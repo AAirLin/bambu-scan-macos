@@ -1,3 +1,5 @@
+> Historical upstream snapshot only. For this fork use [README.md](README.md). Its release, installation and removal instructions differ.
+
 # Bambu Scan (macport)
 
 Run Bambu Lab's Windows **Bambu Scan** 3D scanner software on Apple Silicon Macs. The wrapper uses Wine to run the user-installed Windows app and bridges CUDA compute, USB, and Wi-Fi to macOS.
