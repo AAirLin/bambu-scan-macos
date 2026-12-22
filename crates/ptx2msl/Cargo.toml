@@ -1,0 +1,17 @@
+[package]
+name = "ptx2msl"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ptx2msl"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3

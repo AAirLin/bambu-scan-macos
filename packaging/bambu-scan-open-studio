@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+models=()
+for model in "$@"; do
+    model=${model//\\//}
+    case "$model" in
+        [Cc]:/*.[Oo][Bb][Jj]) model="${WINEPREFIX:?}/drive_c/${model:3}" ;;
+        *) exit 2 ;;
+    esac
+    [[ -f "$model" ]] || exit 1
+    models+=("$model")
+done
+[[ ${#models[@]} -gt 0 ]] || exit 2
+studio_tmp=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)
+exec /usr/bin/open --env "TMPDIR=$studio_tmp" -b com.bambulab.bambu-studio "${models[@]}"
