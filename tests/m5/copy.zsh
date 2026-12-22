@@ -1,0 +1,17 @@
+#!/bin/zsh
+set -eu
+cd ${0:A:h}/../..
+mkdir -p build
+bridge=${LAB_BRIDGE:-$PWD/build/wine-dlls/x86_64-unix/cudart64_12.so}
+[[ -f $bridge ]] || { echo "Missing bridge: $bridge" >&2; exit 1; }
+clang++ -std=c++17 -O2 -fobjc-arc -arch arm64 tests/m5/copy-server.mm target/release/libptx2msl.a -framework Metal -framework Foundation -framework IOKit -o build/copy-server
+clang -O2 -arch x86_64 -Iwine-dlls/cudart64_12 -Iinclude tests/m5/copy-client.c -o build/copy-client
+export BAMBUSCAN_ENGINE_SOCK="./build/copy-$$.sock"
+ready="./build/copy-ready-$$"
+for name in old new; do
+  if [[ $name = old ]];then so=${OLD_BRIDGE:-}; [[ -f $so ]] || continue
+  else so="$bridge"; fi
+  build/copy-server "$BAMBUSCAN_ENGINE_SOCK" "$ready" & pid=$!
+  while [[ ! -S $BAMBUSCAN_ENGINE_SOCK ]]; do kill -0 $pid || exit 1; sleep .02; done
+  build/copy-client "$so" "$ready" "$name"; wait $pid
+done

@@ -575,8 +575,24 @@ int CUDARTAPI cudaHostGetDevicePointer(void **pDevice, void *pHost, unsigned int
     return a.cuda_err ? set_last_err(a.cuda_err) : 0;
 }
 
+/* dragon.dll (KD-tree filtering) turns ALL reported free memory into one neighbour table, whatever the
+ * point count, clears it for every chunk and loops over chunks if the points do not fit. On a discrete GPU
+ * that memory is idle; here it is the Mac's RAM, and 8.7 GB were paged in to filter 0.9M points.
+ * Only that module gets a bounded figure: multiresreconstruction compares free memory with what it needs
+ * and may refuse or change resolution, so everyone else keeps the plain answer. */
+static int sizes_scratch_from_free(const void *caller) {
+    HMODULE mod = NULL;
+    char path[MAX_PATH];
+    DWORD len;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)caller, &mod)) return 0;
+    len = GetModuleFileNameA(mod, path, sizeof(path));
+    if (len < 11 || len >= sizeof(path)) return 0;
+    return !lstrcmpiA(path + len - 11, "\\dragon.dll");
+}
+
 int CUDARTAPI cudaMemGetInfo(size_t *freeMem, size_t *totalMem) {
-    CudartMemInfoArgs a = {0, 0, 0, 0};
+    CudartMemInfoArgs a = {0, 0, 0, sizes_scratch_from_free(__builtin_return_address(0))};
     unix_call(CUDART_UNIX_MEM_INFO, &a);
     if (freeMem) *freeMem = (size_t)a.free_bytes;
     if (totalMem) *totalMem = (size_t)a.total_bytes;

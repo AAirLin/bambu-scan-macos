@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -144,6 +145,8 @@ struct BsKernel {
     uint32_t native_draw=0;
     bool fusion_stack=false;
     bool fusion_seen=false;
+    bool kd_stack=false;
+    int stage=-1;
     uint64_t                    handle;
     uint64_t                    owner_client_id;
     uint64_t                    module_id;
@@ -292,6 +295,7 @@ struct BsMetalContext {
 #include "bs_scratch.inc"
 #include "bs_profile.inc"
 #include "bs_fusion.inc"
+#include "bs_stack.inc"
 
 // The GPU idles down between sync points: launch+sync after a 3 ms gap costs ~890 us cold vs ~165 us kept warm.
 static void *bs_gpu_keepwarm(void *arg) {
@@ -948,11 +952,11 @@ static void bs_compile_unit_psos(
     BsKernel &k=*unit_kernels.front(); // specialized units always contain exactly one kernel
     if (k.pso) {
         std::string().swap(unit.fallback_msl);
-        fprintf(stderr,"[M5Lab] fusion stack ready bytes=%u\n",k.local_bytes);
+        fprintf(stderr,"[M5Lab] %s stack ready bytes=%u\n",k.kd_stack?"kd":"fusion",k.local_bytes);
         return;
     }
-    fprintf(stderr,"[M5Lab] fusion specialization unavailable, retrying original bytes=%u\n",k.local_bytes);
-    k.fusion_stack=false;
+    fprintf(stderr,"[M5Lab] %s specialization unavailable, retrying original bytes=%u\n",k.kd_stack?"kd":"fusion",k.local_bytes);
+    k.fusion_stack=k.kd_stack=false;
     k.compile_ok=1;
     unit.msl_source=std::move(unit.fallback_msl);
     unit.error.clear();
@@ -1184,6 +1188,12 @@ static int bs_compile_module_metal(
                 [NSString stringWithFormat:@"%s.fusion-v2.binarchive",hash.c_str()]];
             binArchiveURL=[NSURL fileURLWithPath:binArchivePath];
         }
+        const BsStackModule *stack=fusion ? nullptr : bs_stack_match(ctx->device,msl_full,staged);
+        if (stack) {
+            binArchivePath=[cacheDir stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"%s.stack-v1.binarchive",hash.c_str()]];
+            binArchiveURL=[NSURL fileURLWithPath:binArchivePath];
+        }
         ParsedMslModule pm;
         bs_parse_msl_module(msl_full, pm);
 
@@ -1266,6 +1276,17 @@ static int bs_compile_module_metal(
                         units[u].fallback_msl=std::move(units[u].msl_source);
                         units[u].msl_source=std::move(fast);
                         k.fusion_stack=true;
+                    }
+                }
+            }
+            if (stack && knames.size()==1) {
+                BsKernel &k=staged[unit_kernel_indices[u].front()];
+                for (unsigned i=0;i<stack->count;++i) if (k.name==stack->abi[i].name && k.reach_vis_fns.empty()) {
+                    std::string fast=units[u].msl_source;
+                    if (bs_stack_rewrite(fast,stack->abi[i])) {
+                        units[u].fallback_msl=std::move(units[u].msl_source);
+                        units[u].msl_source=std::move(fast);
+                        k.fusion_stack=k.kd_stack=true;
                     }
                 }
             }
@@ -1660,14 +1681,26 @@ extern "C" int bs_metal_handle_request_for_client(
                 pthread_mutex_unlock(&ctx->lock);
                 return 0;
             }
+            // Take the slab out of the residency list now, unmap it once every
+            // command buffer that could address it is done. Waiting here would
+            // stall all clients and the IPC reader behind an unrelated kernel.
+            BsSlab slab=it->second;
+            ctx->slabs.erase(it);
+            std::vector<id<MTLCommandBuffer>> pending;
             for (auto &skv : ctx->streams) {
-                bs_flush_stream_locked(skv.second);
+                for (id<MTLCommandBuffer> b:{skv.second.last_cmd_buf,(id<MTLCommandBuffer>)skv.second.detached_wait_buf})
+                    if (b && b.status<MTLCommandBufferStatusCompleted) pending.push_back(b);
             }
             bs_retire_all_completed_events_locked(ctx);
-            bs_free_slab(it->second);
-            ctx->slabs.erase(it);
             bs_make_resp_hdr(hdr, out_hdr, BS_OK, 0);
             pthread_mutex_unlock(&ctx->lock);
+            if (pending.empty()) { bs_free_slab(slab); return 0; }
+            auto held=std::make_shared<BsSlab>(slab);
+            slab.mtl_buf=nil; // bs_free_slab must drop the last reference before munmap
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{ @autoreleasepool {
+                for (id<MTLCommandBuffer> b:pending) [b waitUntilCompleted];
+                bs_free_slab(*held);
+            }});
             return 0;
         }
 
@@ -2247,7 +2280,8 @@ extern "C" int bs_metal_handle_request_for_client(
                         break;
                     }
                     const int radix = bs_radix_kind(kit->second.name);
-                    if (profiling) profile.launch(bs_stage(kit->second,radix));
+                    if (kit->second.stage<0) kit->second.stage=(int)bs_stage(kit->second,radix);
+                    profile.launch((BsStage)kit->second.stage);
                     if (radix >= 0 && !getenv("BAMBUSCAN_DISABLE_RADIX")) {
                         if (cenc) { [cenc endEncoding]; cenc=nil; }
                         if (benc) { [benc endEncoding]; benc=nil; }
@@ -2317,6 +2351,7 @@ extern "C" int bs_metal_handle_request_for_client(
                             if (!lmemBuf)
                                 lmemBuf = [ctx->device newBufferWithLength:(NSUInteger)need_lmem
                                                                options:MTLResourceStorageModeShared];
+                            profile.scratch += need_lmem;
                         } else {
                             if (!ctx->spill_lmem_buf || ctx->spill_lmem_buf.length < need_lmem) {
                                 ctx->spill_lmem_buf = [ctx->device newBufferWithLength:(NSUInteger)need_lmem
@@ -2406,7 +2441,7 @@ extern "C" int bs_metal_handle_request_for_client(
                          threadsPerThreadgroup:MTLSizeMake(bx, by, bz)];
                     if (k.fusion_stack && !k.fusion_seen) {
                         kit->second.fusion_seen=true;
-                        fprintf(stderr,"[M5Lab] fusion stack dispatch bytes=%u\n",k.local_bytes);
+                        fprintf(stderr,"[M5Lab] %s stack dispatch bytes=%u\n",k.kd_stack?"kd":"fusion",k.local_bytes);
                     }
                     if (stamp.target) {
                         [cenc endEncoding]; cenc=nil; residency_bound=false;
@@ -2424,6 +2459,7 @@ extern "C" int bs_metal_handle_request_for_client(
                         if (bs_find_buf_for_va(ctx, op->dst_gpu_va, &buf, &boff)) {
                             if (cenc) { [cenc endEncoding]; cenc = nil; }
                             if (!benc) { benc = [cb blitCommandEncoder]; }
+                            profile.cleared += op->count_bytes;
                             [benc fillBuffer:buf range:NSMakeRange((NSUInteger)boff, (NSUInteger)op->count_bytes) value:(uint8_t)(op->value & 0xFF)];
                         } else {
                             err_code = BS_ERR_INVALID_ARGUMENT;
@@ -2465,6 +2501,7 @@ extern "C" int bs_metal_handle_request_for_client(
                 return 0;
             }
             if (profiling) profile.attach(cb,bh->op_count);
+            profile.watch(cb,bh->op_count);
             if(draw_grid) {
                 const double t0=bs_now_ms();
                 [cb addCompletedHandler:^(id<MTLCommandBuffer> done){

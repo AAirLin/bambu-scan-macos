@@ -10,6 +10,12 @@ cd ${0:A:h}/..
 engine=Contents/MacOS/bambuscan-engine
 bridge=Contents/Resources/wine/lib/wine/x86_64-unix/cudart64_12.so
 sig=packaging/BambuScan.entitlements
+# Windows half of the bridge: optional, built by build-cudart-llvm.zsh or build_all.sh.
+pe=Contents/Resources/wine/lib/wine/x86_64-windows/cudart64_12.dll
+new_pe=build/wine-dlls/x86_64-windows/cudart64_12.dll
+extra=()
+if [[ -f $new_pe && -f "$app/$pe" ]];then extra=($pe)
+else echo "Keeping the installed cudart64_12.dll; no $new_pe was built." >&2; fi
 [[ -f "$app/$bridge" && -f "$app/$engine" ]]
 codesign --verify --deep --strict "$app"
 if [[ ${SKIP_BUILD:-0} != 1 ]];then zsh scripts/build-metal.zsh; fi
@@ -20,11 +26,12 @@ copy="$stage/Stage.app"
 cp -cR "$app" "$copy"
 cp native/engine/bambuscan-engine "$copy/$engine"
 cp build/wine-dlls/x86_64-unix/cudart64_12.so "$copy/$bridge"
+(( $#extra )) && cp $new_pe "$copy/$pe"
 codesign -f -s - --entitlements "$sig" "$copy/$engine"
 codesign -f -s - "$copy/$bridge"
 codesign -f -s - --entitlements "$sig" "$copy"
 codesign --verify --deep --strict "$copy"
-python3 - "$copy" "$app" "$engine" "$bridge" <<'PY'
+python3 - "$copy" "$app" "$engine" "$bridge" $extra <<'PY'
 from pathlib import Path
 import os,sys,shutil,subprocess
 src,dst=map(Path,sys.argv[1:3]); changed=[]

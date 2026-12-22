@@ -15,7 +15,9 @@ STAGES = {
     'UnpackRenderTarget': 'unpack', 'ClearRenderTarget': 'clear',
     'DeviceRadixSort': 'radix', 'UniqueAgent': 'unique',
     'computeRayCastingKernel': 'raycast', 'computeFieldDataKernel': 'field',
-    'insertPointsKernel': 'insert',
+    'insertPointsKernel': 'insert', 'do_rsi': 'kdsearch', 'do_knn': 'kdsearch',
+    'deleteOutliersKDKernel': 'kdoutlier', 'filterCudaKDKernel': 'kdfilter',
+    'filterKernel': 'smooth',
 }
 
 
@@ -55,10 +57,30 @@ def events(logs):
 
 # Only admit the numeric schema emitted by bs_profile.inc. A batch can hold
 # many kernels or transfers. GPU intervals on different queues may overlap.
+NAMES = ('transfer|insert|field|ray|radix|unique|clear|draw|unpack|kdbuild|kdsearch|kdoutlier|kdfilter|'
+         'smooth|mesh|other|mixed')
 PROFILE = re.compile(
-    r'^\[M5Profile\] stage=(transfer|insert|field|ray|radix|unique|clear|draw|unpack|other|mixed) '
+    r'^\[M5Profile\] stage=(' + NAMES + r') '
     r'ops=[0-9]{1,10} kernels=[0-9]{1,10} encode_ms=([0-9]{1,12}\.[0-9]{4}) '
     r'gpu_ms=(-?[0-9]{1,12}\.[0-9]{4}) wall_ms=([0-9]{1,12}\.[0-9]{4}) error=([01])$', re.M)
+
+
+SLOW = re.compile(
+    r'^\[M5Lab\] slow batch stage=(' + NAMES + r') ops=[0-9]{1,10} gpu_ms=(-?[0-9]{1,12}\.[0-9]) '
+    r'wall_ms=([0-9]{1,12}\.[0-9]) scratch_mib=([0-9]{1,9}) clear_mib=([0-9]{1,9}) error=[01]$', re.M)
+
+
+def slow_summary(engine):
+    """Batches over 250 ms. wall far above gpu means paging or queueing, not kernel time."""
+    out = {}
+    for stage, gpu, wall, scratch, clear in SLOW.findall(engine):
+        row = out.setdefault(stage, dict(count=0, gpu_ms=0., wall_ms=0., max_scratch_mib=0, max_clear_mib=0))
+        row['count'] += 1
+        row['gpu_ms'] = round(row['gpu_ms'] + float(gpu), 1)
+        row['wall_ms'] = round(row['wall_ms'] + float(wall), 1)
+        row['max_scratch_mib'] = max(row['max_scratch_mib'], int(scratch))
+        row['max_clear_mib'] = max(row['max_clear_mib'], int(clear))
+    return out
 
 
 def profile_summary(engine):
@@ -83,10 +105,16 @@ def profile_summary(engine):
     return buckets
 
 
+FINISH_TASK = 3  # SubWinProgress task of "finish scan". Wrap, texture and others reuse the same window.
+
+
 def finish_times(wine):
-    """Last finish cycle in the log window. No timestamps, filenames or project IDs in output."""
-    cycle = {}
-    start = finished = None
+    """Last finish cycle in the log window. No timestamps, filenames or project IDs in output.
+
+    The window can receive its completion shortly BEFORE the worker logs success, so a cycle keeps
+    both times in any order. Never pair with another task: the user may start one much later.
+    """
+    cycle, start, finished, shown = {}, None, None, None
     for line in wine.splitlines():
         if not line.startswith('[') or len(line) < 26 or line[24] != ']':
             continue
@@ -95,6 +123,9 @@ def finish_times(wine):
         elif 'Finish scan succeeded' in line and 'WorkScan.cpp:FinishScan' in line:
             event = 'finished'
         elif 'completion_received=true' in line and 'SubWinProgress.cpp:OnShowProgress' in line:
+            task = re.search(r'\btask=(\d+)', line)
+            if task and int(task[1]) != FINISH_TASK:
+                continue
             event = 'ui'
         else:
             continue
@@ -103,15 +134,16 @@ def finish_times(wine):
         except ValueError:
             continue
         if event == 'begin':
-            start, finished, cycle = stamp, None, {}
+            start, finished, shown, cycle = stamp, None, None, {}
         elif event == 'finished':
-            cycle = {}
+            finished, cycle = stamp, {}
             if start and stamp >= start:
                 cycle['finish_compute_s'] = round((stamp-start).total_seconds(), 3)
-            finished, start = stamp, None
-        elif finished and stamp >= finished:
-            cycle['finish_to_ui_s'] = round((stamp-finished).total_seconds(), 3)
-            finished = None
+            start = None
+        elif shown is None:
+            shown = stamp
+        if finished and shown and 'finish_to_ui_s' not in cycle:
+            cycle['finish_to_ui_s'] = max(0., round((shown-finished).total_seconds(), 3))
     return cycle
 
 
@@ -121,6 +153,10 @@ def report(logs):
     wine = tail(logs / 'wine.log')
     if '[M5Profile]' in engine:
         state['recent_batches'] = profile_summary(engine)
+    if '[M5Lab] slow batch' in engine:
+        state['slow_batches'] = slow_summary(engine)
+    state['kd_stack_ready'] = sorted({int(v) for v in re.findall(r'\[M5Lab\] kd stack ready bytes=(288|1600|1664|2160|10848)\b', engine)})
+    state['kd_stack_seen'] = sorted({int(v) for v in re.findall(r'\[M5Lab\] kd stack dispatch bytes=(288|1600|1664|2160|10848)\b', engine)})
     state['native_draw_ready'] = '[M5Lab] native draw ready:' in engine
     state['native_point_seen'] = '[M5Lab] native draw point hit=' in engine
     state['stamp_ready'] = '[M5Lab] point stamp ready' in engine
@@ -133,6 +169,7 @@ def report(logs):
     state['ui_stops'] = wine.count('UI unresponsive, heartbeat_gap_ms:')
     state['ui_recoveries'] = wine.count('UI recovered, heartbeat_gap_ms:')
     for name, pattern, text in [
+        ('kd_table_mib', r'\[M5Lab\] kd table budget mib=(\d+) of \d+', wine),
         ('fusion_pool_mib', r'fusion scratch grow need=\d+ capacity=(\d+) MiB', engine),
         ('points', r'\[ScanPointCount\][^\n]*? count=(\d+)', wine),
         ('last_progress_pct', r'Progress Type: \d+, Percentage: (\d+(?:\.\d+)?)', wine),

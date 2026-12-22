@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 /* Standard CUDA error codes */
@@ -55,6 +56,7 @@ typedef struct SlabInfo {
     uint64_t   size_bytes;
     uint8_t   *cpu_base;
     int        dedicated;
+    unsigned   pins;       /* host copies running outside g_lock */
     FreeRange *frees;
     size_t     free_count;
     size_t     free_cap;
@@ -147,7 +149,7 @@ __attribute__((constructor)) static void lab_init(void) {
             for(int i=0;i<BS_ROWS;i++) flight[i*BS_COLS+BS_COLS-1]='\n';}
     }
     close(fd);
-    fprintf(stderr,"[M5Lab] bridge lock=%s; memset=stream-fence; diagnostic ring=%s\n",selected_lock==&fair_lock?"fair":"fallback",flight?"on":"off");
+    fprintf(stderr,"[M5Lab] bridge lock=%s; memset=stream-fence; copy=unlocked; diagnostic ring=%s\n",selected_lock==&fair_lock?"fair":"fallback",flight?"on":"off");
 }
 // All rows are written under g_lock. Do not record buffers, scanner IDs or project paths.
 static void record_event(const char *fmt,...) {
@@ -486,6 +488,71 @@ static int flush_all_streams_locked(int sync_after) {
     return BS_CUDA_SUCCESS;
 }
 
+static int fence_submit_locked(uint64_t handle, uint32_t cmd, int *fd, uint32_t *st);
+static int fence_wait(int fd, uint32_t st, uint64_t handle, uint32_t cmd);
+
+/* Wait for the device (or one stream) WITHOUT holding g_lock, then take it again. The fence covers
+ * everything submitted before the call, like the synchronous IPC it replaces, but a slow kernel no
+ * longer stops every other thread that uses CUDA. Look up slabs, arrays and records only afterwards:
+ * the tables may have been reallocated in between. */
+static int drain_relock(uint64_t stream, int all) {
+    int fd = -1;
+    uint32_t st = BS_ERR_IO;
+    const uint32_t cmd = all ? BS_CMD_FENCE_DEVICE : BS_CMD_FENCE_STREAM;
+    int err = fence_submit_locked(all ? 0 : stream, cmd, &fd, &st);
+    if (err != BS_CUDA_SUCCESS || st != BS_FENCE_PENDING) {
+        if (fd >= 0) close(fd);
+        return err;
+    }
+    pthread_mutex_unlock(&g_lock);
+    err = fence_wait(fd, st, all ? 0 : stream, cmd);
+    pthread_mutex_lock(&g_lock);
+    return err;
+}
+
+static pthread_cond_t g_unpinned = PTHREAD_COND_INITIALIZER;
+#define COPY_UNLOCKED_BYTES (256ull * 1024ull)
+
+static size_t pin_slab_locked(uint64_t cpu_ptr) {
+    for (size_t i = 0; i < g_slab_count; ++i) {
+        uint64_t base = (uint64_t)(uintptr_t)g_slabs[i].cpu_base;
+        if (base && cpu_ptr >= base && cpu_ptr < base + g_slabs[i].size_bytes) {
+            g_slabs[i].pins++;
+            return i;
+        }
+    }
+    return (size_t)-1;
+}
+
+/* Unmapping waits for copies in flight. Bounded: Wine may have killed the copying thread at exit. */
+static void wait_unpinned_locked(void) {
+    struct timespec ts = { 5, 0 };
+    if (pthread_cond_timedwait_relative_np(&g_unpinned, &g_lock, &ts) != 0) {
+        for (size_t i = 0; i < g_slab_count; ++i) g_slabs[i].pins = 0;
+    }
+}
+
+/* Entered and left with g_lock held. Large copies release it: 1 GB takes tens of milliseconds, and
+ * far longer when the pages have to be faulted in. */
+static void copy_rows_relock(void *dst, uint64_t dpitch, const void *src, uint64_t spitch, uint64_t width, uint64_t rows) {
+    const int unlocked = rows && width >= COPY_UNLOCKED_BYTES / rows;
+    size_t a = (size_t)-1, b = (size_t)-1;
+    if (unlocked) {
+        a = pin_slab_locked((uint64_t)(uintptr_t)dst);
+        b = pin_slab_locked((uint64_t)(uintptr_t)src);
+        pthread_mutex_unlock(&g_lock);
+    }
+    for (uint64_t r = 0; r < rows; ++r)
+        memmove((uint8_t *)dst + r * dpitch, (const uint8_t *)src + r * spitch, (size_t)width);
+    if (unlocked) {
+        pthread_mutex_lock(&g_lock);
+        /* A slab keeps its index while pinned; the count is zero only after a timed-out shutdown. */
+        if (a < g_slab_count && g_slabs[a].pins) g_slabs[a].pins--;
+        if (b < g_slab_count && g_slabs[b].pins) g_slabs[b].pins--;
+        pthread_cond_broadcast(&g_unpinned);
+    }
+}
+
 /* Raw LZ4 block decompressor matching CUDA fatbin 0x2000 payload encoding */
 static int lz4_decompress_block(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
     size_t ip = 0, op = 0;
@@ -668,6 +735,9 @@ static void free_module_rec(ModuleRec *mod) {
 }
 
 static void reset_client_state_locked(int reset_modules) {
+    for (size_t i = 0; i < g_slab_count; ++i) {
+        while (i < g_slab_count && g_slabs[i].pins) { wait_unpinned_locked(); i = 0; }
+    }
     flush_all_streams_locked(1);
     reset_arrays_locked();
     if (g_ipc.fd >= 0) {
@@ -782,13 +852,14 @@ static int slab_is_completely_free(const SlabInfo *s) {
     return s->cpu_base && s->free_count == 1 && s->frees[0].off == 0 && s->frees[0].len == s->size_bytes;
 }
 
+/* The caller has already drained the device. */
 static int free_mem_locked(uint64_t ptr) {
+    int err;
     if (!ptr) return BS_CUDA_SUCCESS;
-    int err = flush_all_streams_locked(1);
-    if (err != BS_CUDA_SUCCESS) return err;
     for (size_t i = 0; i < g_alloc_count; ++i) {
         if (g_allocs[i].cpu_ptr == ptr || g_allocs[i].gpu_va == ptr) {
             SlabInfo *s = &g_slabs[g_allocs[i].slab_idx];
+            if (s->pins) { wait_unpinned_locked(); i = (size_t)-1; continue; }
             if (s->dedicated) {
                 err = release_engine_slab_locked(s->slab_id);
                 if (err != BS_CUDA_SUCCESS) return err;
@@ -830,7 +901,8 @@ static int unix_free(void *args) {
     CudartFreeArgs *a = (CudartFreeArgs *)args;
     if (!a->ptr) { a->cuda_err = BS_CUDA_SUCCESS; return 0; }
     pthread_mutex_lock(&g_lock);
-    a->cuda_err = free_mem_locked(a->ptr);
+    a->cuda_err = drain_relock(0, 1);
+    if (a->cuda_err == BS_CUDA_SUCCESS) a->cuda_err = free_mem_locked(a->ptr);
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -867,11 +939,11 @@ static int unix_memcpy(void *args) {
     }
 
     /* Host involvement or synchronous memcpy: sync pending GPU ops on stream (or all streams if sync) */
-    err = a->is_async ? flush_stream_locked(a->stream_handle, 1) : flush_all_streams_locked(1);
+    err = drain_relock(a->stream_handle, !a->is_async);
     if (err == BS_CUDA_SUCCESS) {
         void *d_cpu = (void *)(uintptr_t)ptr_to_cpu_ptr(a->dst, NULL);
         const void *s_cpu = (const void *)(uintptr_t)ptr_to_cpu_ptr(a->src, NULL);
-        memmove(d_cpu, s_cpu, (size_t)a->count_bytes);
+        copy_rows_relock(d_cpu, 0, s_cpu, 0, a->count_bytes, 1);
     }
     a->cuda_err = err;
     pthread_mutex_unlock(&g_lock);
@@ -881,13 +953,11 @@ static int unix_memcpy(void *args) {
 static int unix_memcpy_2d(void *args) {
     CudartMemcpy2DArgs *a = (CudartMemcpy2DArgs *)args;
     pthread_mutex_lock(&g_lock);
-    int err = a->is_async ? flush_stream_locked(a->stream_handle, 1) : flush_all_streams_locked(1);
+    int err = drain_relock(a->stream_handle, !a->is_async);
     if (err == BS_CUDA_SUCCESS && a->width_bytes > 0 && a->height > 0) {
         uint8_t *d = (uint8_t *)(uintptr_t)ptr_to_cpu_ptr(a->dst, NULL);
         const uint8_t *s = (const uint8_t *)(uintptr_t)ptr_to_cpu_ptr(a->src, NULL);
-        for (uint64_t r = 0; r < a->height; ++r) {
-            memmove(d + r * a->dpitch, s + r * a->spitch, (size_t)a->width_bytes);
-        }
+        copy_rows_relock(d, a->dpitch, s, a->spitch, a->width_bytes, a->height);
     }
     a->cuda_err = err;
     pthread_mutex_unlock(&g_lock);
@@ -918,15 +988,13 @@ static int unix_memset(void *args) {
         memcpy(sb->buf + sb->len, &op, sizeof(op));
         sb->len += sizeof(op);
         sb->op_count++;
-        if (!a->is_async && a->stream_handle == 0) {
+        if (!a->is_async) {
             // A synchronous cudaMemset behind a busy draw used to wait on the IPC
             // reader *and* the process-wide lock. Submit in order and snapshot
-            // stream 0 while locked. Only the caller waits for the status word;
+            // this stream while locked. Only the caller waits for the status word;
             // no CPU access to the slab or StreamBatch occurs after unlocking.
-            a->cuda_err = wait_fence_and_unlock(0, BS_CMD_FENCE_STREAM);
+            a->cuda_err = wait_fence_and_unlock(a->stream_handle, BS_CMD_FENCE_STREAM);
             return 0;
-        } else if (!a->is_async) {
-            err = flush_batch_locked(sb, 1);
         } else if (sb->op_count >= BATCH_MAX_OPS || sb->len >= BATCH_MAX_BYTES) {
             err = flush_batch_locked(sb, 0);
         }
@@ -937,6 +1005,34 @@ static int unix_memset(void *args) {
     a->cuda_err = err;
     pthread_mutex_unlock(&g_lock);
     return 0;
+}
+
+/* Upper bound for a scratch table that the caller derives from "free" memory. Large enough for one or
+ * two chunks, small enough not to push other applications (and the SDK's own data) into swap. */
+static uint64_t working_set_limit(uint64_t free_bytes) {
+    const uint64_t MiB = 1ull << 20;
+    const char *env = getenv("BAMBUSCAN_KD_TABLE_MIB");
+    uint64_t limit = 4096 * MiB, phys = 0;
+    size_t len = sizeof(phys);
+    if (env && *env) {
+        unsigned long long v = strtoull(env, NULL, 10);
+        if (!v) return free_bytes;              /* 0 restores the unbounded report */
+        limit = v * MiB;
+    } else {
+        vm_statistics64_data_t vm;
+        mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+        mach_port_t host = mach_host_self();
+        if (!sysctlbyname("hw.memsize", &phys, &len, NULL, 0) && phys / 6 < limit) limit = phys / 6;
+        /* Pages the system can hand out without compressing or swapping anything. */
+        if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n) == KERN_SUCCESS) {
+            uint64_t idle = ((uint64_t)vm.free_count + vm.purgeable_count + vm.external_page_count) * vm_kernel_page_size;
+            if (idle * 3 / 4 < limit) limit = idle * 3 / 4;
+        }
+        mach_port_deallocate(mach_task_self(), host);
+    }
+    /* The SDK subtracts up to 1 GiB without checking for underflow. */
+    if (limit < 2048 * MiB) limit = 2048 * MiB;
+    return free_bytes < limit ? free_bytes : limit;
 }
 
 static int unix_mem_info(void *args) {
@@ -958,6 +1054,12 @@ static int unix_mem_info(void *args) {
             a->total_bytes = g_init_resp.total_unified_mem_bytes;
         }
         free(resp);
+        if (a->working_set) {
+            uint64_t all = a->free_bytes;
+            a->free_bytes = working_set_limit(all);
+            fprintf(stderr, "[M5Lab] kd table budget mib=%llu of %llu\n", (unsigned long long)(a->free_bytes >> 20),
+                    (unsigned long long)(all >> 20));
+        }
     }
     a->cuda_err = err;
     pthread_mutex_unlock(&g_lock);
@@ -1253,7 +1355,7 @@ static int unix_register_var(void *args) {
 static int unix_memcpy_to_symbol(void *args) {
     CudartMemcpySymbolArgs *a = (CudartMemcpySymbolArgs *)args;
     pthread_mutex_lock(&g_lock);
-    int err = a->is_async ? flush_stream_locked(a->stream_handle, 1) : flush_all_streams_locked(1);
+    int err = drain_relock(a->stream_handle, !a->is_async);
     if (err != BS_CUDA_SUCCESS) { a->cuda_err = err; pthread_mutex_unlock(&g_lock); return 0; }
 
     VarRec *vr = NULL;
@@ -1482,22 +1584,25 @@ static int wait_fence(uint64_t handle, uint32_t cmd) {
     return wait_fence_and_unlock(handle,cmd);
 }
 
-static int wait_fence_and_unlock(uint64_t handle, uint32_t cmd) {
-    int fd=-1;
-    uint32_t st=BS_ERR_IO;
+/* Under g_lock: submit what is batched and capture a completion token. */
+static int fence_submit_locked(uint64_t handle, uint32_t cmd, int *fd, uint32_t *st) {
     bool all=cmd==BS_CMD_FENCE_DEVICE, stream=cmd==BS_CMD_FENCE_STREAM;
     int err=stream ? flush_stream_locked(handle,0) : flush_all_streams_locked(0);
-    if (!err) {
-        int rc=timed_call(&g_ipc,cmd,all?NULL:&handle,all?0:sizeof(handle),&st,NULL,NULL,&fd);
-        if (rc!=0) err=BS_CUDA_ERROR_LAUNCH_FAILED;
-        else if (st==BS_ERR_NOT_SUPPORTED) {
-            uint32_t legacy=all?BS_CMD_DEVICE_SYNC:(stream?BS_CMD_STREAM_SYNC:BS_CMD_EVENT_SYNC);
-            rc=timed_call(&g_ipc,legacy,all?NULL:&handle,all?0:sizeof(handle),&st,NULL,NULL,NULL);
-            err=rc?BS_CUDA_ERROR_LAUNCH_FAILED:map_bs_err(st);
-        } else if (st!=BS_FENCE_PENDING) err=map_bs_err(st);
+    if (err) return err;
+    int rc=timed_call(&g_ipc,cmd,all?NULL:&handle,all?0:sizeof(handle),st,NULL,NULL,fd);
+    if (rc!=0) return BS_CUDA_ERROR_LAUNCH_FAILED;
+    if (*st==BS_ERR_NOT_SUPPORTED) {
+        uint32_t legacy=all?BS_CMD_DEVICE_SYNC:(stream?BS_CMD_STREAM_SYNC:BS_CMD_EVENT_SYNC);
+        rc=timed_call(&g_ipc,legacy,all?NULL:&handle,all?0:sizeof(handle),st,NULL,NULL,NULL);
+        return rc?BS_CUDA_ERROR_LAUNCH_FAILED:map_bs_err(*st);
     }
-    pthread_mutex_unlock(&g_lock);
-    if (!err && st==BS_FENCE_PENDING) {
+    return *st==BS_FENCE_PENDING ? BS_CUDA_SUCCESS : map_bs_err(*st);
+}
+
+/* Without g_lock: wait for the token. Always closes fd. */
+static int fence_wait(int fd, uint32_t st, uint64_t handle, uint32_t cmd) {
+    int err=BS_CUDA_SUCCESS;
+    if (st==BS_FENCE_PENDING) {
         if (fd<0) return BS_CUDA_ERROR_LAUNCH_FAILED;
         uint64_t start=now_us();
         struct pollfd f={.fd=fd,.events=POLLIN};
@@ -1509,6 +1614,15 @@ static int wait_fence_and_unlock(uint64_t handle, uint32_t cmd) {
     }
     if (fd>=0) close(fd);
     return err;
+}
+
+static int wait_fence_and_unlock(uint64_t handle, uint32_t cmd) {
+    int fd=-1;
+    uint32_t st=BS_ERR_IO;
+    int err=fence_submit_locked(handle,cmd,&fd,&st);
+    pthread_mutex_unlock(&g_lock);
+    if (err) { if (fd>=0) close(fd); return err; }
+    return fence_wait(fd,st,handle,cmd);
 }
 
 static int unix_stream_sync(void *args) {
@@ -1720,11 +1834,14 @@ static int unix_array_alloc(void *args) {
 static int unix_array_free(void *args) {
     CudartArrayFreeArgs *a = (CudartArrayFreeArgs *)args;
     pthread_mutex_lock(&g_lock);
-    a->cuda_err = BS_CUDA_SUCCESS;
-    for (size_t i = 0; i < g_arr_count; ++i) {
+    int err = drain_relock(0, 1);
+    a->cuda_err = err;
+    for (size_t i = 0; err == BS_CUDA_SUCCESS && i < g_arr_count; ++i) {
         if (g_arrays[i].array_handle == a->array_handle) {
-            a->cuda_err = free_mem_locked(g_arrays[i].cpu_ptr);
-            if (a->cuda_err == BS_CUDA_SUCCESS) g_arrays[i] = g_arrays[--g_arr_count];
+            /* Take the record out first: freeing may wait for a copy and give up the lock. */
+            uint64_t cpu = g_arrays[i].cpu_ptr;
+            g_arrays[i] = g_arrays[--g_arr_count];
+            a->cuda_err = free_mem_locked(cpu);
             break;
         }
     }
@@ -1735,7 +1852,7 @@ static int unix_array_free(void *args) {
 static int unix_memcpy_to_array(void *args) {
     CudartArrayCopyArgs *a = (CudartArrayCopyArgs *)args;
     pthread_mutex_lock(&g_lock);
-    flush_all_streams_locked(1);
+    (void)drain_relock(0, 1);
     ArrayRec *ar = find_array(a->dst_array);
     if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; pthread_mutex_unlock(&g_lock); return 0; }
     uint64_t sz = a->width_bytes;
@@ -1750,7 +1867,7 @@ static int unix_memcpy_to_array(void *args) {
     uint64_t off = a->h_offset * ar->pitch + a->w_offset;
     if (sz > 0) {
         const void *scpu = (const void *)(uintptr_t)ptr_to_cpu_ptr(a->src_ptr, NULL);
-        memmove((uint8_t *)(uintptr_t)ar->cpu_ptr + off, scpu, (size_t)sz);
+        copy_rows_relock((uint8_t *)(uintptr_t)ar->cpu_ptr + off, 0, scpu, 0, sz, 1);
     }
     a->cuda_err = BS_CUDA_SUCCESS;
     pthread_mutex_unlock(&g_lock);
@@ -1760,7 +1877,7 @@ static int unix_memcpy_to_array(void *args) {
 static int unix_memcpy_2d_array(void *args) {
     CudartArrayCopyArgs *a = (CudartArrayCopyArgs *)args;
     pthread_mutex_lock(&g_lock);
-    flush_all_streams_locked(1);
+    (void)drain_relock(0, 1);
     ArrayRec *ar = find_array(a->dst_array);
     if (!ar) { a->cuda_err = BS_CUDA_ERROR_INVALID_VALUE; pthread_mutex_unlock(&g_lock); return 0; }
     if (a->width_bytes == 0 || a->height == 0) {
@@ -1783,9 +1900,7 @@ static int unix_memcpy_2d_array(void *args) {
     const uint8_t *scpu = (const uint8_t *)(uintptr_t)ptr_to_cpu_ptr(a->src_ptr, NULL);
     uint64_t base_off = a->h_offset * ar->pitch + a->w_offset;
     uint8_t *dcpu = (uint8_t *)(uintptr_t)ar->cpu_ptr + base_off;
-    for (uint64_t r = 0; r < rows; ++r) {
-        memmove(dcpu + r * ar->pitch, scpu + r * a->spitch, (size_t)row_sz);
-    }
+    copy_rows_relock(dcpu, ar->pitch, scpu, a->spitch, row_sz, rows);
     a->cuda_err = BS_CUDA_SUCCESS;
     pthread_mutex_unlock(&g_lock);
     return 0;
@@ -1889,18 +2004,19 @@ static int unix_host_register(void *args) {
 static int unix_host_unregister(void *args) {
     CudartHostRegArgs *a = (CudartHostRegArgs *)args;
     pthread_mutex_lock(&g_lock);
+    int err = drain_relock(0, 1);
+    if (err != BS_CUDA_SUCCESS) {
+        a->cuda_err = err;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
     for (size_t i = 0; i < g_host_reg_count; ++i) {
         if (g_host_regs[i].host_ptr == a->host_ptr) {
-            int err = flush_all_streams_locked(1);
-            if (err != BS_CUDA_SUCCESS) {
-                a->cuda_err = err;
-                pthread_mutex_unlock(&g_lock);
-                return 0;
-            }
-            uint64_t dev_cpu = ptr_to_cpu_ptr(g_host_regs[i].dev_ptr, NULL);
-            memcpy((void *)(uintptr_t)g_host_regs[i].host_ptr, (const void *)(uintptr_t)dev_cpu, (size_t)g_host_regs[i].size_bytes);
+            HostRegRec rec = g_host_regs[i];
+            uint64_t dev_cpu = ptr_to_cpu_ptr(rec.dev_ptr, NULL);
+            g_host_regs[i] = g_host_regs[--g_host_reg_count];
+            memcpy((void *)(uintptr_t)rec.host_ptr, (const void *)(uintptr_t)dev_cpu, (size_t)rec.size_bytes);
             a->cuda_err = free_mem_locked(dev_cpu);
-            if (a->cuda_err == BS_CUDA_SUCCESS) g_host_regs[i] = g_host_regs[--g_host_reg_count];
             pthread_mutex_unlock(&g_lock);
             return 0;
         }

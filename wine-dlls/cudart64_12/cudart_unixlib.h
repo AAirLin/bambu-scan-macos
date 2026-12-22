@@ -115,7 +115,7 @@ typedef struct CudartMemInfoArgs {
     uint64_t free_bytes;
     uint64_t total_bytes;
     int32_t  cuda_err;
-    int32_t  reserved;
+    int32_t  working_set;   /* in: the caller sizes one scratch table from free_bytes (0 = plain query) */
 } CudartMemInfoArgs;
 
 typedef struct CudartRegisterFatbinArgs {
