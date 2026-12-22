@@ -22,14 +22,20 @@ python3 tools/scan_status.py --seconds 3
 zsh scripts/update-lab.zsh "/path/to/Bambu Scan M5 Lab.app"
 ```
 
-`engine_running=false` 时报告的是留存日志。`native_draw_ready` 是着色器匹配成功，`native_point_seen` 才是实际提交过点渲染。`bridge_events` 反映桥接活动，不等同于成品点数；没有活动也可能是暂停、CPU 计算或等待设备，不能单凭它判断死锁。日志只统计最近 4 MiB，环形记录只有 512 条。
+`engine_running=false` 时报告的是留存日志。`bridge_events` 是桥接事件数，不是成品点数；没有活动也可能是暂停、CPU 计算或等待设备。每份日志只统计最近 4 MiB，环形记录只有 512 条。较早事件可能已移出窗口。
+
+- `native_draw_ready`、`stamp_ready`、`fusion_stack_ready` 表示匹配或编译成功；`native_point_seen`、`stamp_seen`、`fusion_stack_seen` 表示观察到对应绘制或计算请求。融合列表中的 `128` 和 `3088` 分别代表场数据、光线投射的每线程局部字节数。准备成功不等于实际用到，编码过也不等于设备端没有丢帧。
+- `finish_compute_s` 是上一次结束扫描从进度开始到 SDK 报完成的秒数；`finish_to_ui_s` 是随后界面报告收到完成通知的秒数。两者都需要日志中有对应的起止标记。某项缺失可能只是日志被截断，不等于正在等待。
+- 要定位某个阶段，完全退出后可用 `BAMBUSCAN_METAL_PROFILE=1 "/path/to/Bambu Scan M5 Lab.app/Contents/MacOS/BambuScanLauncher"` 启动，再运行 `python3 tools/scan_status.py --seconds 0`。`recent_batches` 按阶段汇总 Metal 命令缓冲；`mixed` 只计一次。`wall_ms` 包含排队、执行和完成回调，不是纯等待。多队列可并行，不能直接相加当作界面总耗时。逐批记录默认关闭。
 
 ## 做了哪些改动
 
 | 路径 | 内容 |
 | --- | --- |
-| [点与网格绘制](native/metal-runtime/bs_draw.inc) | 对特定 MSL 摘要和参数布局使用原生 64 位 `atomic_min`，把深度和颜色作为一个值提交。使用每队列的上一层快照，避免把原有等深度像素覆盖掉。 |
-| [融合临时内存](native/metal-runtime/bs_scratch.inc) | 仅复用指定的场计算和光线投射内核使用的线程私有空间。队列隔离、按需增长、总保留上限，超限回退。 |
+| [点与网格绘制](native/metal-runtime/bs_draw.inc) | 对特定 MSL 摘要和参数布局使用原生 64 位 `atomic_min`，把深度和颜色作为一个值提交。直接绘制使用每队列的上一层快照，避免把原有等深度像素覆盖掉。 |
+| [大点云预览](native/metal-runtime/bs_stamp.inc) | 把方形点覆盖范围拆成 3×3 中心和窄边两层，按像素合并最近深度及其颜色。仅在满足点数、视口和点径条件时启用；小场景或双层缓冲分配失败继续直接绘制。 |
+| [场计算与光线投射](native/metal-runtime/bs_fusion.inc) | 对两段匹配的翻译结果使用 Metal 线程局部存储和明确的地址空间。场计算中的[双精度除法与平方根](native/metal-runtime/bs_fusion_math.inc)用整数余数校正估计值，保留原舍入流程。插点保持原实现。 |
+| [融合回退](native/metal-runtime/bs_scratch.inc) | 不匹配或编译失败时走原始翻译，保留按队列隔离、按需增长、有预算上限的临时缓冲复用。 |
 | [排序](native/metal-runtime/bs_radix.inc) / [相邻去重](native/metal-runtime/bs_unique.inc) | 用分阶段 Metal 计算替代目标 CUB/Thrust 内核的跨线程组等待，保持键序及有效负载。不是通用 CUDA 实现。 |
 | [桥接](wine-dlls/cudart64_12/cudart64_12_unix.c) / [服务端](native/metal-runtime/bs_metal_runtime.mm) | 获取与请求对应的完成凭据，再释放进程级锁。调用方仍等待真实 GPU 结果。新旧进程的 IPC 版本不可混用。 |
 | [USB](wine-dlls/wineusb/pdo_lock.h) / [启动器](macos-app/AppDelegate.swift) | Wine 设备枚举互斥修复，独立目录，支持 `bambu-scan` 登录回调和可切换的 Retina 2×。 |
@@ -38,7 +44,7 @@ zsh scripts/update-lab.zsh "/path/to/Bambu Scan M5 Lab.app"
 
 ## 构建要求
 
-Metal 测试需要 Apple Silicon、可用的 Metal 设备及对应 SDK、Apple Clang、Rust/Cargo、Python 3 和可执行 x86_64 进程的系统环境。完整绘制测试要求 `MTLGPUFamilyApple9` 或更新的兼容设备。`BAMBU_TEST_CACHE` 可指定本机 `Cache/Metal`；缓存不随仓库分发。仅构建运行时用 `zsh scripts/build-metal.zsh`。现有本机构建环境可选用被忽略的 `build/local-rust`、`build/local-cargo`，公开源码不依赖绝对路径。
+Metal 测试需要 Apple Silicon、可用的 Metal 设备及对应 SDK、Apple Clang、Rust/Cargo、Python 3 和可执行 x86_64 进程的系统环境。完整绘制与融合测试要求 `MTLGPUFamilyApple9` 或更新的兼容设备。`BAMBU_TEST_CACHE` 可指定本机 `Cache/Metal`；缓存不随仓库分发。仅构建运行时用 `zsh scripts/build-metal.zsh`。现有本机构建环境可选用被忽略的 `build/local-rust`、`build/local-cargo`，公开源码不依赖绝对路径。
 
 完整 DMG 构建沿用上游的 macOS 26+ SDK、Wine Stable、MinGW-w64、`uv`、Bison 3、LLVM 及 Mesa 依赖，具体见 [上游构建说明](README.upstream.md#build-from-source) 和 [Mesa 构建文件](wine-dlls/mesa-kk/Makefile)。可用 `BAMBUSCAN_WINE_SRC` 指向 Wine 的运行时目录。LLVM-MinGW 单独重建 USB 驱动可用 `LLVM_MINGW=/path/to/llvm-mingw zsh scripts/build-usb-llvm.zsh`。
 

@@ -2,9 +2,11 @@
 """Read-only, allow-listed diagnostics for a local M5 Lab run. No raw lines or paths."""
 import argparse
 import json
+import math
 import re
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path.home() / 'Library/Application Support/BambuScanM5Lab'
@@ -51,14 +53,83 @@ def events(logs):
     return result
 
 
+# Only admit the numeric schema emitted by bs_profile.inc. A batch can hold
+# many kernels or transfers. GPU intervals on different queues may overlap.
+PROFILE = re.compile(
+    r'^\[M5Profile\] stage=(transfer|insert|field|ray|radix|unique|clear|draw|unpack|other|mixed) '
+    r'ops=[0-9]{1,10} kernels=[0-9]{1,10} encode_ms=([0-9]{1,12}\.[0-9]{4}) '
+    r'gpu_ms=(-?[0-9]{1,12}\.[0-9]{4}) wall_ms=([0-9]{1,12}\.[0-9]{4}) error=([01])$', re.M)
+
+
+def profile_summary(engine):
+    buckets = {}
+    for stage, enc, gpu, wall, error in PROFILE.findall(engine):
+        row = buckets.setdefault(stage, dict(batches=0, errors=0, encode_ms=0., wall_ms=0., samples=[]))
+        row['batches'] += 1
+        row['errors'] += int(error)
+        row['encode_ms'] += float(enc)
+        row['wall_ms'] += float(wall)
+        if error == '0' and float(gpu) >= 0:
+            row['samples'].append(float(gpu))
+    for row in buckets.values():
+        samples = sorted(row.pop('samples'))
+        n = row['gpu_samples'] = len(samples)
+        row['encode_ms'] = round(row['encode_ms'], 3)
+        row['wall_ms'] = round(row['wall_ms'], 3)
+        if samples:
+            row['gpu_ms'] = round(sum(samples), 3)
+            row['gpu_p50_ms'] = samples[(n-1)//2]
+            row['gpu_p95_ms'] = samples[math.ceil(n*.95)-1]
+    return buckets
+
+
+def finish_times(wine):
+    """Last finish cycle in the log window. No timestamps, filenames or project IDs in output."""
+    cycle = {}
+    start = finished = None
+    for line in wine.splitlines():
+        if not line.startswith('[') or len(line) < 26 or line[24] != ']':
+            continue
+        if 'Progress Type: 62, Percentage: 0,' in line and 'WorkScan.cpp:ProgressCallback' in line:
+            event = 'begin'
+        elif 'Finish scan succeeded' in line and 'WorkScan.cpp:FinishScan' in line:
+            event = 'finished'
+        elif 'completion_received=true' in line and 'SubWinProgress.cpp:OnShowProgress' in line:
+            event = 'ui'
+        else:
+            continue
+        try:
+            stamp = datetime.strptime(line[1:24], '%Y-%m-%d %H:%M:%S.%f')
+        except ValueError:
+            continue
+        if event == 'begin':
+            start, finished, cycle = stamp, None, {}
+        elif event == 'finished':
+            cycle = {}
+            if start and stamp >= start:
+                cycle['finish_compute_s'] = round((stamp-start).total_seconds(), 3)
+            finished, start = stamp, None
+        elif finished and stamp >= finished:
+            cycle['finish_to_ui_s'] = round((stamp-finished).total_seconds(), 3)
+            finished = None
+    return cycle
+
+
 def report(logs):
     state = events(logs)
     engine = tail(logs / 'engine.log')
     wine = tail(logs / 'wine.log')
+    if '[M5Profile]' in engine:
+        state['recent_batches'] = profile_summary(engine)
     state['native_draw_ready'] = '[M5Lab] native draw ready:' in engine
     state['native_point_seen'] = '[M5Lab] native draw point hit=' in engine
+    state['stamp_ready'] = '[M5Lab] point stamp ready' in engine
+    state['stamp_seen'] = '[M5Lab] point stamp dispatch hit=' in engine
+    state['fusion_stack_ready'] = sorted({int(v) for v in re.findall(r'\[M5Lab\] fusion stack ready bytes=(128|3088)\b', engine)})
+    state['fusion_stack_seen'] = sorted({int(v) for v in re.findall(r'\[M5Lab\] fusion stack dispatch bytes=(128|3088)\b', engine)})
     state['memset_stream_fence'] = 'memset=stream-fence' in wine
     state['draw_over_100ms_or_error'] = engine.count('[M5Lab] draw completion')
+    state.update(finish_times(wine))
     state['ui_stops'] = wine.count('UI unresponsive, heartbeat_gap_ms:')
     state['ui_recoveries'] = wine.count('UI recovered, heartbeat_gap_ms:')
     for name, pattern, text in [

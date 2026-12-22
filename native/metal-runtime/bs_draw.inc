@@ -15,7 +15,9 @@ static bool bs_draw_rewrite(std::string &source) {
     for (auto name:bs_draw_names) {
         auto pos=s.find(std::string("kernel void ")+name+"(\n");
         if(pos==std::string::npos) return false;
-        s.insert(s.find('\n',pos)+1,"    device const ulong* bs_prior [[buffer(7)]],\n");
+        s.insert(s.find('\n',pos)+1,name==bs_draw_names[0] ?
+            "    device ulong* bs_prior [[buffer(7)]], constant uint& bs_defer [[buffer(8)]],\n" :
+            "    device const ulong* bs_prior [[buffer(7)]],\n");
     }
     struct Site {unsigned base, addr, oldval, packed, next;};
     // Registers in this one translation. Both outcomes of the old CAS loop
@@ -44,6 +46,9 @@ static bool bs_draw_rewrite(std::string &source) {
         s.replace(begin,end-begin,update);
     }
     if(s.find("_ptx_atom64_dev(_ptx_ctx,")!=std::string::npos) return false;
+    const auto at=s.find("        _r__p88 = ((((int)(_r__r68))) < (2));");
+    if (at==std::string::npos) return false;
+    s.insert(at,bs_stamp_scatter);
     source.swap(s);return true;
 }
 
@@ -62,10 +67,10 @@ static bool bs_draw_specialize(id<MTLDevice> device, std::string &source, std::v
     return true;
 }
 
-// A tracked, queue-local read-only copy is required for layering on top of a
-// previous draw. Copy on GPU, never wait on the host or map/modify the vertices.
-static uint32_t bs_draw_snapshot(BsMetalContext *ctx, uint64_t client, BsStream &stream,
-    id<MTLCommandBuffer> cb, const BsKernel &k, const BsBatchLaunchOp *op, const uint8_t *p) {
+// A tracked queue-local buffer holds either the original layer (direct draw)
+// or two new layers (deferred draw). Never read back or modify the vertices.
+static uint32_t bs_prepare_draw(BsMetalContext *ctx, uint64_t client, BsStream &stream,
+    id<MTLCommandBuffer> cb, const BsKernel &k, const BsBatchLaunchOp *op, const uint8_t *p, BsStamp &stamp) {
     const unsigned kind=k.native_draw-1;
     if(kind>1 || k.owner_client_id!=client || op->param_bytes_len!=bs_draw_bytes[kind] ||
         k.name!=bs_draw_names[kind]) return BS_ERR_INVALID_ARGUMENT;
@@ -81,18 +86,32 @@ static uint32_t bs_draw_snapshot(BsMetalContext *ctx, uint64_t client, BsStream 
         src=s.mtl_buf;off=va-s.gpu_va;break;
     }
     if(!src || off+bytes>src.length) return BS_ERR_INVALID_ARGUMENT;
+    float diameter=0;
+    if (!kind) memcpy(&diameter,p+720,sizeof(diameter));
+    bool defer=!kind && diameter>=2.5f && n>=250000 && uint64_t(n)*16>=uint64_t(w)*h && w<=16384 && h<=16384 &&
+               bytes<=128ull*1024*1024 && bs_stamp_ready(ctx);
+    if (defer && (!stream.draw_prior || stream.draw_prior.length<2*bytes)) {
+        auto layers=[ctx->device newBufferWithLength:2*bytes options:MTLResourceStorageModePrivate];
+        if (layers) stream.draw_prior=layers;
+        else defer=false;
+    }
     if(!stream.draw_prior || stream.draw_prior.length<bytes) {
         stream.draw_prior=[ctx->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
         if(!stream.draw_prior) return BS_ERR_OUT_OF_MEMORY;
     }
     id<MTLBlitCommandEncoder> blit=[cb blitCommandEncoder];
     if(!blit) return BS_ERR_METAL_ERROR;
-    [blit copyFromBuffer:src sourceOffset:off toBuffer:stream.draw_prior destinationOffset:0 size:bytes];
+    if (defer) {
+        [blit fillBuffer:stream.draw_prior range:NSMakeRange(0,2*bytes) value:255];
+        stamp.target=src;stamp.offset=off;stamp.size[0]=w;stamp.size[1]=h;
+    } else {
+        [blit copyFromBuffer:src sourceOffset:off toBuffer:stream.draw_prior destinationOffset:0 size:bytes];
+    }
     [blit endEncoding];
     auto hit=++ctx->draw_count[kind];
     if(hit<=2 || !(hit&(hit-1)) || (kind==0 && n>=360000 && !ctx->draw_360k)) {
-        fprintf(stderr,"[M5Lab] native draw %s hit=%llu elements=%u viewport=%ux%u grid=%u\n",
-                kind?"mesh":"point",(unsigned long long)hit,n,w,h,op->grid_x);
+        fprintf(stderr,"[M5Lab] native draw %s hit=%llu elements=%u viewport=%ux%u grid=%u stamp=%d\n",
+                kind?"mesh":"point",(unsigned long long)hit,n,w,h,op->grid_x,defer);
         if(!kind && n>=360000) ctx->draw_360k=true;
     }
     return BS_OK;

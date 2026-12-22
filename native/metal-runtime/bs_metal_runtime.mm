@@ -133,6 +133,7 @@ struct BsVisibleFnUnit {
 };
 
 struct BsCompileUnit {
+    std::string    fallback_msl;
     std::string    msl_source;
     id<MTLLibrary> library;
     bool           attempted;
@@ -141,6 +142,8 @@ struct BsCompileUnit {
 
 struct BsKernel {
     uint32_t native_draw=0;
+    bool fusion_stack=false;
+    bool fusion_seen=false;
     uint64_t                    handle;
     uint64_t                    owner_client_id;
     uint64_t                    module_id;
@@ -232,6 +235,9 @@ struct BsSurface {
 struct BsMetalContext {
     uint64_t draw_count[2]={};
     bool draw_360k=false;
+    uint64_t stamp_count=0;
+    bool stamp_tried=false;
+    id<MTLComputePipelineState> stamp_pso=nil;
     bool radix_tried=false;
     uint64_t radix_hits=0;
     id<MTLComputePipelineState> radix_pso[5]={};
@@ -281,8 +287,11 @@ struct BsMetalContext {
 
 #include "bs_unique.inc"
 #include "bs_radix.inc"
+#include "bs_stamp.inc"
 #include "bs_draw.inc"
 #include "bs_scratch.inc"
+#include "bs_profile.inc"
+#include "bs_fusion.inc"
 
 // The GPU idles down between sync points: launch+sync after a 3 ms gap costs ~890 us cold vs ~165 us kept warm.
 static void *bs_gpu_keepwarm(void *arg) {
@@ -775,7 +784,7 @@ static void bs_compile_vis_fn_unit(
     vu.msl_source.shrink_to_fit();
 }
 
-static void bs_compile_unit_psos(
+static void bs_try_compile_unit_psos(
     id<MTLDevice> dev,
     BsCompileUnit &unit,
     const std::vector<BsVisibleFnUnit> &vis_fns,
@@ -916,6 +925,40 @@ static void bs_compile_unit_psos(
     unit.library = nil;
     unit.msl_source.clear();
     unit.msl_source.shrink_to_fit();
+}
+
+static void bs_compile_unit_psos(
+    id<MTLDevice> dev,
+    BsCompileUnit &unit,
+    const std::vector<BsVisibleFnUnit> &vis_fns,
+    std::vector<BsKernel *> &unit_kernels,
+    id<MTLBinaryArchive> archive,
+    bool archiveExisted,
+    bool bypass_cache,
+    bool &hit_all,
+    bool &archiveDirty,
+    std::string &out_err
+) {
+    auto compile=[&] {
+        bs_try_compile_unit_psos(dev,unit,vis_fns,unit_kernels,archive,archiveExisted,
+                                 bypass_cache,hit_all,archiveDirty,out_err);
+    };
+    compile();
+    if (unit.fallback_msl.empty()) return;
+    BsKernel &k=*unit_kernels.front(); // specialized units always contain exactly one kernel
+    if (k.pso) {
+        std::string().swap(unit.fallback_msl);
+        fprintf(stderr,"[M5Lab] fusion stack ready bytes=%u\n",k.local_bytes);
+        return;
+    }
+    fprintf(stderr,"[M5Lab] fusion specialization unavailable, retrying original bytes=%u\n",k.local_bytes);
+    k.fusion_stack=false;
+    k.compile_ok=1;
+    unit.msl_source=std::move(unit.fallback_msl);
+    unit.error.clear();
+    unit.attempted=false;
+    out_err.clear();
+    compile();
 }
 
 static bool bs_ensure_kernel_pso_locked(BsMetalContext *ctx, BsKernel &k) {
@@ -1132,7 +1175,13 @@ static int bs_compile_module_metal(
         if(bs_draw_specialize(ctx->device,msl_full,staged)) {
             // Never mix fast draw pipelines with a stock binary archive (or vice versa).
             binArchivePath=[cacheDir stringByAppendingPathComponent:
-                [NSString stringWithFormat:@"%s.draw-v1.binarchive",hash.c_str()]];
+                [NSString stringWithFormat:@"%s.draw-v2.binarchive",hash.c_str()]];
+            binArchiveURL=[NSURL fileURLWithPath:binArchivePath];
+        }
+        const bool fusion=bs_fusion_match(ctx->device,msl_full,staged);
+        if (fusion) {
+            binArchivePath=[cacheDir stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"%s.fusion-v2.binarchive",hash.c_str()]];
             binArchiveURL=[NSURL fileURLWithPath:binArchivePath];
         }
         ParsedMslModule pm;
@@ -1209,6 +1258,17 @@ static int bs_compile_module_metal(
                 knames.push_back(staged[ki].msl_name);
             }
             units[u].msl_source = bs_build_unit_msl(pm, knames);
+            if (fusion && knames.size()==1) {
+                BsKernel &k=staged[unit_kernel_indices[u].front()];
+                for (auto &abi:bs_fusion_abis) if (k.name==abi.name && k.reach_vis_fns.empty()) {
+                    std::string fast=units[u].msl_source;
+                    if (bs_fusion_rewrite(fast,abi)) {
+                        units[u].fallback_msl=std::move(units[u].msl_source);
+                        units[u].msl_source=std::move(fast);
+                        k.fusion_stack=true;
+                    }
+                }
+            }
         }
     }
 
@@ -1621,6 +1681,15 @@ extern "C" int bs_metal_handle_request_for_client(
                     const auto &kernels=entry.second.kernels;
                     if (std::any_of(kernels.begin(),kernels.end(),[](const BsKernel &k){return bs_radix_kind(k.name)==2;})) {
                         if (bs_radix_ready(ctx)) fprintf(stderr,"[M5Lab] native radix ready: 5 Metal pipelines\n");
+                        break;
+                    }
+                }
+            }
+            if (ready && !ctx->stamp_tried && !getenv("BAMBUSCAN_DISABLE_NATIVE_DRAW")) {
+                for (const auto &entry:ctx->precompiled_modules) {
+                    const auto &kernels=entry.second.kernels;
+                    if (std::any_of(kernels.begin(),kernels.end(),[](const BsKernel &k){return k.native_draw==1;})) {
+                        if (bs_stamp_ready(ctx)) fprintf(stderr,"[M5Lab] point stamp ready\n");
                         break;
                     }
                 }
@@ -2153,6 +2222,9 @@ extern "C" int bs_metal_handle_request_for_client(
             // Tracked scratch belongs to this batch; never share across streaming queues.
             id<MTLBuffer> radix_scratch = nil;
             unsigned draw_grid=0;
+            BsBatchProfile profile;
+            const bool profiling=bs_profile_enabled();
+            if (profiling) profile.started=bs_now_ms();
 
             size_t off = sizeof(BsBatchHeader);
             uint32_t err_code = BS_OK;
@@ -2175,6 +2247,7 @@ extern "C" int bs_metal_handle_request_for_client(
                         break;
                     }
                     const int radix = bs_radix_kind(kit->second.name);
+                    if (profiling) profile.launch(bs_stage(kit->second,radix));
                     if (radix >= 0 && !getenv("BAMBUSCAN_DISABLE_RADIX")) {
                         if (cenc) { [cenc endEncoding]; cenc=nil; }
                         if (benc) { [benc endEncoding]; benc=nil; }
@@ -2231,7 +2304,7 @@ extern "C" int bs_metal_handle_request_for_client(
                     }
 
                     id<MTLBuffer> lmemBuf = ctx->dummy_const_buf;
-                    if (k.local_bytes > 0) {
+                    if (k.local_bytes > 0 && !k.fusion_stack) {
                         uint64_t need_lmem = k.local_bytes;
                         for (uint32_t dim : {gx,gy,gz,bx,by,bz}) {
                             if (need_lmem > (UINT64_MAX-4095) / dim) { err_code=BS_ERR_OUT_OF_MEMORY; break; }
@@ -2258,10 +2331,11 @@ extern "C" int bs_metal_handle_request_for_client(
                     }
 
                     if (benc) { [benc endEncoding]; benc = nil; residency_bound = false; }
+                    BsStamp stamp;
                     if (k.native_draw) {
                         if (cenc) { [cenc endEncoding]; cenc=nil; }
                         residency_bound=false;
-                        err_code=bs_draw_snapshot(ctx,client_id,sit->second,cb,k,op,pbytes);
+                        err_code=bs_prepare_draw(ctx,client_id,sit->second,cb,k,op,pbytes,stamp);
                         if(err_code!=BS_OK) {
                             fprintf(stderr,"[M5Lab] draw rejected kind=%u err=%u args=%u bytes=%u\n",
                                     k.native_draw,err_code,op->arg_count,op->param_bytes_len);
@@ -2289,7 +2363,7 @@ extern "C" int bs_metal_handle_request_for_client(
                     if (k.spilled_shared_bytes > 0) {
                         [cenc useResource:spillBuf usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
                     }
-                    if (k.local_bytes > 0) {
+                    if (k.local_bytes > 0 && !k.fusion_stack) {
                         [cenc useResource:lmemBuf usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
                     }
 
@@ -2315,6 +2389,10 @@ extern "C" int bs_metal_handle_request_for_client(
                     [cenc setBuffer:spillBuf offset:0 atIndex:4];
                     [cenc setBuffer:lmemBuf offset:0 atIndex:5];
                     if(k.native_draw) [cenc setBuffer:sit->second.draw_prior offset:0 atIndex:7];
+                    if (k.native_draw==1) {
+                        uint32_t defer=stamp.target!=nil;
+                        [cenc setBytes:&defer length:sizeof(defer) atIndex:8];
+                    }
                     if (k.vft) {
                         [cenc setVisibleFunctionTable:k.vft atBufferIndex:6];
                     }
@@ -2326,6 +2404,16 @@ extern "C" int bs_metal_handle_request_for_client(
 
                     [cenc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
                          threadsPerThreadgroup:MTLSizeMake(bx, by, bz)];
+                    if (k.fusion_stack && !k.fusion_seen) {
+                        kit->second.fusion_seen=true;
+                        fprintf(stderr,"[M5Lab] fusion stack dispatch bytes=%u\n",k.local_bytes);
+                    }
+                    if (stamp.target) {
+                        [cenc endEncoding]; cenc=nil; residency_bound=false;
+                        if (!stamp.resolve(ctx,cb,sit->second.draw_prior)) { err_code=BS_ERR_METAL_ERROR;break; }
+                        auto count=++ctx->stamp_count;
+                        if (!(count&(count-1))) fprintf(stderr,"[M5Lab] point stamp dispatch hit=%llu\n",(unsigned long long)count);
+                    }
                 } else if (kind == BS_BATCH_OP_MEMSET) {
                     if (off + sizeof(BsBatchMemsetOp) > payload_len) { err_code = BS_ERR_INVALID_ARGUMENT; break; }
                     const BsBatchMemsetOp *op = (const BsBatchMemsetOp *)(payload + off);
@@ -2376,6 +2464,7 @@ extern "C" int bs_metal_handle_request_for_client(
                 pthread_mutex_unlock(&ctx->lock);
                 return 0;
             }
+            if (profiling) profile.attach(cb,bh->op_count);
             if(draw_grid) {
                 const double t0=bs_now_ms();
                 [cb addCompletedHandler:^(id<MTLCommandBuffer> done){
