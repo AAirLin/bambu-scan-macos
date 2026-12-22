@@ -11,7 +11,7 @@ import threading
 def main(launcher):
     with tempfile.TemporaryDirectory(dir="/tmp") as user_home:
         env = dict(os.environ, CFFIXED_USER_HOME=user_home)
-        base = Path(user_home, "Library/Application Support/BambuScan")
+        base = Path(user_home, "Library/Application Support/BambuScanM5Lab")
 
         def run(*args, expected=0):
             result = subprocess.run([launcher, *args], env=env, capture_output=True,

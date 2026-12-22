@@ -44,6 +44,11 @@ enum WineManagerError: LocalizedError {
 /// Manages `bambuscan-engine`, Wine prefix initialization, Z:/UserFiles/D: hygiene, and launching Bambu Scan.exe.
 final class WineManager: @unchecked Sendable {
     static let shared = WineManager()
+    static let lowResKey = "M5LowResolution"
+    // Freeze the pair for the entire Wine session, even if the menu changes mid-launch.
+    private let retina = !UserDefaults.standard.bool(forKey: WineManager.lowResKey)
+    private var retinaMode: String { retina ? "y" : "n" }
+    private var logPixels: String { retina ? "000000c0" : "00000060" }
 
     private let paths = AppPaths.shared
     private let lock = NSLock()
@@ -137,7 +142,8 @@ final class WineManager: @unchecked Sendable {
                 || !regText.contains("\"gpu_info\"=\"builtin\"")
                 || !regText.contains("\"nvml\"=\"builtin\"")
                 || !regText.contains("\"Personal\"=\"E:\\\\\"")
-                || !regText.contains("\"RetinaMode\"=\"y\"")
+                || !regText.contains("\"RetinaMode\"=\"\(retinaMode)\"")
+                || !regText.contains("\"LogPixels\"=dword:\(logPixels)")
                 || !systemText.contains("[System\\\\ControlSet001\\\\Services\\\\wineusb]")) {
                 try applyRegistryOverrides(wineURL: wineURL)
             }
@@ -226,10 +232,10 @@ final class WineManager: @unchecked Sendable {
         "vcruntime140_threads"="builtin"
 
         [HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]
-        "RetinaMode"="y"
+        "RetinaMode"="\(retinaMode)"
 
         [HKEY_CURRENT_USER\\Control Panel\\Desktop]
-        "LogPixels"=dword:000000c0
+        "LogPixels"=dword:\(logPixels)
 
         [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders]
         "Personal"="E:\\\\"
@@ -329,7 +335,7 @@ final class WineManager: @unchecked Sendable {
         throw WineManagerError.engineFailedToStart("Timed out waiting for \(paths.engineSocketPath)")
     }
 
-    /// Starts the in-process CoreWLAN AF_UNIX server on `Run/wlan.sock` so Location Services TCC applies to Bambu Scan (macport).app.
+    /// Starts the in-process CoreWLAN AF_UNIX server on `Run/wlan.sock` so Location Services TCC applies to Bambu Scan M5 Lab.app.
     func startWlanServerIfNeeded() throws {
         try paths.ensureBaseDirectories()
         setenv("BAMBUSCAN_WLAN_PROFILES", paths.wlanProfilesDir.path, 1)
@@ -486,6 +492,13 @@ final class WineManager: @unchecked Sendable {
         proc.arguments = arguments
         var env = buildWineEnvironment()
         mesaEnvironment(&env)
+        let flight = paths.logsDir.appendingPathComponent("metal-bridge.log")
+        let prev = paths.logsDir.appendingPathComponent("metal-bridge.previous.log")
+        if FileManager.default.fileExists(atPath: flight.path) {
+            try? FileManager.default.removeItem(at: prev)
+            try? FileManager.default.moveItem(at: flight, to: prev)
+        }
+        env["BAMBUSCAN_M5_DIAG"] = flight.path
         env["BAMBUSCAN_REQUIRE_PRECOMPILED"] = "1"
         proc.environment = env
         proc.currentDirectoryURL = paths.extractedAppDir
@@ -642,7 +655,7 @@ final class WineManager: @unchecked Sendable {
         try? FileManager.default.removeItem(at: paths.enginePidFile)
     }
 
-    /// Shuts down runtime processes and removes `~/Library/Application Support/BambuScan/` completely.
+    /// Shuts down runtime processes and removes `~/Library/Application Support/BambuScanM5Lab/` completely.
     func resetAppData() throws {
         shutdownAll()
         if FileManager.default.fileExists(atPath: paths.baseDir.path) {

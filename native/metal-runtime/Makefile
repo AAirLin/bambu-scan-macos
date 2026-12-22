@@ -11,7 +11,7 @@ all: $(BUILD_DIR)/libbs_metal.a $(BUILD_DIR)/bambuscan-ptx-compile $(BUILD_DIR)/
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/bs_metal_runtime.o: bs_metal_runtime.mm bs_metal_server.h $(ROOT)/include/bambuscan_protocol.h | $(BUILD_DIR)
+$(BUILD_DIR)/bs_metal_runtime.o: bs_metal_runtime.mm bs_unique.inc bs_radix.inc bs_draw.inc bs_scratch.inc bs_metal_server.h $(ROOT)/include/bambuscan_protocol.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c bs_metal_runtime.mm -o $@
 
 $(BUILD_DIR)/libbs_metal.a: $(BUILD_DIR)/bs_metal_runtime.o

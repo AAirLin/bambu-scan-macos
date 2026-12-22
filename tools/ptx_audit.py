@@ -2,14 +2,14 @@
 """
 Static PTX, Fatbin & Binary Audit tool for the Bambu Scan Apple Silicon (arm64) port.
 
-Scans all .dll and .exe binaries in ~/Library/Application Support/BambuScan/ExtractedApp/
+Scans all .dll and .exe binaries in ~/Library/Application Support/BambuScanM5Lab/ExtractedApp/
 for NVIDIA fatbin containers (magic 0xba55ed50), decompresses PTX payloads (LZ4 raw block,
 LZ4 frame via /opt/homebrew/bin/lz4, zlib, or uncompressed), deduplicates across SM targets
 (choosing the highest SM per fatbin while checking lower SMs for extra symbols), saves
 canonical PTX modules outside the git repository under:
-  ~/Library/Application Support/BambuScan/ExtractedPTX/<dll_stem>/mod_XXXX_smYY.ptx
+  ~/Library/Application Support/BambuScanM5Lab/ExtractedPTX/<dll_stem>/mod_XXXX_smYY.ptx
 and writes a complete machine-readable inventory + Apple Silicon cliff-risk analysis to:
-  ~/Library/Application Support/BambuScan/Audit/ptx_inventory.json
+  ~/Library/Application Support/BambuScanM5Lab/Audit/ptx_inventory.json
 """
 
 from __future__ import annotations
@@ -1288,7 +1288,7 @@ def run_audit(
 
 
 def main() -> int:
-    default_base = Path.home() / "Library" / "Application Support" / "BambuScan"
+    default_base = Path.home() / "Library" / "Application Support" / "BambuScanM5Lab"
     ap = argparse.ArgumentParser(
         description="Static PTX, Fatbin & Binary Audit for Bambu Scan Windows binaries."
     )

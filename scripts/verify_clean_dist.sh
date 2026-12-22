@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="$ROOT/dist/Bambu Scan (macport).app"
+APP_DIR="$ROOT/dist/Bambu Scan M5 Lab.app"
 DMG_PATH="$ROOT/dist/BambuScan-0.1.2-arm64.dmg"
 REPO_ONLY=0
 ALLOW_PARTIAL="${ALLOW_PARTIAL:-0}"
@@ -29,7 +29,7 @@ check_git_paths() {
       crates/ptx2msl/tests/fixtures/*.ptx)
         continue
         ;;
-      *.exe|*.msi|*.dll|*.so|*.dylib|*.model|*.fatbin|*.cubin|*.ptx|*.bspreset|*.qm|*.dmg|*.app|*.app/*|ExtractedApp/*|ExtractedPTX/*|WinePrefix/*|Bambu_Scan_*|*/gs_emul.c)
+      *.epj|*.bspr|*.ply|*.h5|*.stl|*.log|*.sample|*.sock|*.sys|*.msl|*.binarchive|*.ptxmeta-v1|*.metallib|*.p12|*.pkg|*.exe|*.msi|*.dll|*.so|*.dylib|*.model|*.fatbin|*.cubin|*.ptx|*.bspreset|*.qm|*.dmg|*.app|*.app/*|ExtractedApp/*|ExtractedPTX/*|WinePrefix/*|Bambu_Scan_*|*/gs_emul.c)
         fail "$label contains prohibited binary/proprietary file: $path"
         ;;
     esac
@@ -125,11 +125,11 @@ CHECKSUMS
   echo "    OK: $label passed clean-bundle, arm64 arch, and codesign checks"
 }
 
-echo "==> [2/3] Auditing dist/Bambu Scan (macport).app"
+echo "==> [2/3] Auditing dist/Bambu Scan M5 Lab.app"
 if [[ -d "$APP_DIR" ]]; then
-  audit_app_bundle "$APP_DIR" "dist/Bambu Scan (macport).app"
+  audit_app_bundle "$APP_DIR" "dist/Bambu Scan M5 Lab.app"
 else
-  fail "dist/Bambu Scan (macport).app not found (run scripts/build_dmg.sh first)"
+  fail "dist/Bambu Scan M5 Lab.app not found (run scripts/build_dmg.sh first)"
 fi
 
 echo "==> [3/3] Auditing mounted DMG ($DMG_PATH)"
@@ -145,8 +145,8 @@ cleanup() {
 trap cleanup EXIT
 
 hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MNT_DIR" -quiet
-[[ -d "$MNT_DIR/Bambu Scan (macport).app" ]] || fail "Mounted DMG missing Bambu Scan (macport).app"
+[[ -d "$MNT_DIR/Bambu Scan M5 Lab.app" ]] || fail "Mounted DMG missing Bambu Scan M5 Lab.app"
 [[ -L "$MNT_DIR/Applications" ]] || fail "Mounted DMG missing /Applications symlink"
-audit_app_bundle "$MNT_DIR/Bambu Scan (macport).app" "mounted DMG Bambu Scan (macport).app"
+audit_app_bundle "$MNT_DIR/Bambu Scan M5 Lab.app" "mounted DMG Bambu Scan M5 Lab.app"
 
 echo "AUDIT PASSED: checked repository paths, app bundle, and disk image."

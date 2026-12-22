@@ -140,6 +140,7 @@ struct BsCompileUnit {
 };
 
 struct BsKernel {
+    uint32_t native_draw=0;
     uint64_t                    handle;
     uint64_t                    owner_client_id;
     uint64_t                    module_id;
@@ -180,6 +181,10 @@ struct BsPrecompiledModule {
 };
 
 struct BsStream {
+    id<MTLBuffer> draw_prior=nil;
+    id<MTLBuffer> fusion_local=nil;
+    uint64_t fusion_client=0;
+    id<MTLEvent> timeline=nil;
     uint64_t              stream_id;
     uint64_t              owner_client_id;
     id<MTLCommandQueue>   queue;
@@ -189,6 +194,8 @@ struct BsStream {
 };
 
 struct BsEvent {
+    id<MTLEvent> timeline=nil;
+    bool failed=false;
     uint64_t              event_id;
     uint64_t              owner_client_id;
     uint32_t              flags;
@@ -223,10 +230,17 @@ struct BsSurface {
 };
 
 struct BsMetalContext {
+    uint64_t draw_count[2]={};
+    bool draw_360k=false;
+    bool radix_tried=false;
+    uint64_t radix_hits=0;
+    id<MTLComputePipelineState> radix_pso[5]={};
+    bool unique_tried=false;
+    uint64_t unique_hits=0;
+    id<MTLComputePipelineState> unique_pso[3]={};
     pthread_mutex_t                           lock;
     id<MTLDevice>                             device;
     id<MTLCommandQueue>                       default_queue;
-    id<MTLSharedEvent>                        shared_event;
     uint64_t                                  next_shared_event_val;
     uint64_t                                  next_cmd_buf_tag;
     id<MTLBuffer>                             locks_buf;
@@ -264,6 +278,11 @@ struct BsMetalContext {
     double                                    keepwarm_until_ms = 0;
     bool                                      keepwarm_stop = false;
 };
+
+#include "bs_unique.inc"
+#include "bs_radix.inc"
+#include "bs_draw.inc"
+#include "bs_scratch.inc"
 
 // The GPU idles down between sync points: launch+sync after a 3 ms gap costs ~890 us cold vs ~165 us kept warm.
 static void *bs_gpu_keepwarm(void *arg) {
@@ -313,7 +332,7 @@ static void bs_note_gpu_activity(BsMetalContext *ctx) {
 }
 
 static id<MTLCommandBuffer> bs_take_stream_wait_locked(BsStream &stream) {
-    id<MTLCommandBuffer> cb = stream.last_cmd_buf;
+    id<MTLCommandBuffer> cb = stream.last_cmd_buf ?: stream.detached_wait_buf;
     if (cb) {
         stream.detached_wait_buf = cb;
         stream.last_cmd_buf = nil;
@@ -334,6 +353,7 @@ static void bs_retire_completed_event_locked(BsEvent &ev) {
     if (!ev.recorded_cmd_buf) return;
     MTLCommandBufferStatus st = ev.recorded_cmd_buf.status;
     if (st == MTLCommandBufferStatusCompleted || st == MTLCommandBufferStatusError) {
+        ev.failed = st==MTLCommandBufferStatusError;
         ev.gpu_start_time = ev.recorded_cmd_buf.GPUStartTime;
         ev.gpu_end_time = ev.recorded_cmd_buf.GPUEndTime;
         ev.recorded_cmd_buf = nil;
@@ -457,7 +477,6 @@ extern "C" BsMetalContext *bs_metal_context_create(void) {
         ctx->compile_job_limit = std::max<NSUInteger>(1,
             std::min(process.activeProcessorCount, dev.maximumConcurrentCompilationTaskCount));
         ctx->default_queue = [dev newCommandQueue];
-        ctx->shared_event = [dev newSharedEvent];
         ctx->next_shared_event_val = 1;
         ctx->next_cmd_buf_tag = 1;
         ctx->locks_buf = [dev newBufferWithLength:(4096 * sizeof(uint32_t)) options:MTLResourceStorageModeShared];
@@ -1110,6 +1129,12 @@ static int bs_compile_module_metal(
     std::vector<std::vector<uint32_t>> unit_kernel_indices;
     if (ptx_res->msl_source) {
         std::string msl_full(ptx_res->msl_source);
+        if(bs_draw_specialize(ctx->device,msl_full,staged)) {
+            // Never mix fast draw pipelines with a stock binary archive (or vice versa).
+            binArchivePath=[cacheDir stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"%s.draw-v1.binarchive",hash.c_str()]];
+            binArchiveURL=[NSURL fileURLWithPath:binArchivePath];
+        }
         ParsedMslModule pm;
         bs_parse_msl_module(msl_full, pm);
 
@@ -1387,6 +1412,8 @@ static void bs_reset_client_locked(BsMetalContext *ctx, uint64_t client_id, bool
     for (auto &skv : ctx->streams) {
         if (skv.first == 0 || skv.second.owner_client_id == client_id) {
             bs_flush_stream_locked(skv.second);
+            if (skv.second.fusion_client==client_id) skv.second.fusion_local=nil;
+            skv.second.draw_prior=nil;
         }
     }
     bs_retire_all_completed_events_locked(ctx);
@@ -1588,6 +1615,16 @@ extern "C" int bs_metal_handle_request_for_client(
             bool ready = !payload_len && !ctx->precompiled_modules.empty() &&
                          ctx->precompiling_modules.empty() &&
                          (ctx->precompiled_only || ctx->modules.empty());
+            // Compile the native replacement here, not in the first live GPU fence.
+            if (ready && !ctx->radix_tried && !getenv("BAMBUSCAN_DISABLE_RADIX")) {
+                for (const auto &entry:ctx->precompiled_modules) {
+                    const auto &kernels=entry.second.kernels;
+                    if (std::any_of(kernels.begin(),kernels.end(),[](const BsKernel &k){return bs_radix_kind(k.name)==2;})) {
+                        if (bs_radix_ready(ctx)) fprintf(stderr,"[M5Lab] native radix ready: 5 Metal pipelines\n");
+                        break;
+                    }
+                }
+            }
             if (ready) ctx->precompiled_only = true;
             bs_make_resp_hdr(hdr, out_hdr, ready ? BS_OK : BS_ERR_INVALID_ARGUMENT, 0);
             pthread_mutex_unlock(&ctx->lock);
@@ -1783,6 +1820,72 @@ extern "C" int bs_metal_handle_request_for_client(
             return 0;
         }
 
+        if (cmd == BS_CMD_FENCE_DEVICE || cmd == BS_CMD_FENCE_STREAM || cmd == BS_CMD_FENCE_EVENT) {
+            // Snapshot under ctx->lock, retaining each buffer. Keep stream state visible to
+            // overlapping syncs and to the slab-free path. Never wait on the IPC reader.
+            const bool all=cmd==BS_CMD_FENCE_DEVICE;
+            uint64_t handle=0;
+            if (payload_len!=(all?0:sizeof(handle))) {
+                pthread_mutex_unlock(&ctx->lock);
+                bs_make_resp_hdr(hdr,out_hdr,BS_ERR_INVALID_ARGUMENT,0); return 0;
+            }
+            if (!all) memcpy(&handle,payload,sizeof(handle));
+            std::vector<id<MTLCommandBuffer>> pending;
+            uint32_t result=BS_OK;
+            if (cmd==BS_CMD_FENCE_EVENT) {
+                auto it=ctx->events.find(handle);
+                if (it==ctx->events.end()) result=BS_ERR_NOT_FOUND;
+                else {
+                    bs_retire_completed_event_locked(it->second);
+                    if (it->second.failed) result=BS_ERR_METAL_ERROR;
+                    if (it->second.recorded_cmd_buf) pending.push_back(it->second.recorded_cmd_buf);
+                }
+            } else for (auto &kv:ctx->streams) {
+                if (!all && kv.first!=handle) continue;
+                auto &st=kv.second;
+                id<MTLCommandBuffer> b=st.last_cmd_buf ?: st.detached_wait_buf;
+                if (!b) continue;
+                auto status=b.status;
+                if (status==MTLCommandBufferStatusError) result=BS_ERR_METAL_ERROR;
+                else if (status!=MTLCommandBufferStatusCompleted) pending.push_back(b);
+            }
+            pthread_mutex_unlock(&ctx->lock);
+            if (pending.empty()) { bs_make_resp_hdr(hdr,out_hdr,result,0); return 0; }
+            int fds[2];
+            // The client only reads one status word. On Darwin a short-lived
+            // UNIX socketpair passed via SCM_RIGHTS intermittently produced EOF
+            // before the status reached the reader. A pipe keeps the atomic word
+            // queued after writer close; EOF without a word must still be an error.
+            if (pipe(fds)!=0) {
+                // Resource pressure: preserve sync semantics on this request.
+                for (id<MTLCommandBuffer> b:pending) {
+                    [b waitUntilCompleted];
+                    if (b.status!=MTLCommandBufferStatusCompleted) result=BS_ERR_METAL_ERROR;
+                }
+                bs_make_resp_hdr(hdr,out_hdr,result,0); return 0;
+            }
+            int writer=fds[1];
+            fcntl(writer,F_SETNOSIGPIPE,1);
+            fcntl(writer,F_SETFD,FD_CLOEXEC);
+            fcntl(fds[0],F_SETFD,FD_CLOEXEC);
+            *out_fd=fds[0];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{ @autoreleasepool {
+                uint32_t status=result;
+                for (id<MTLCommandBuffer> b:pending) {
+                    [b waitUntilCompleted];
+                    if (b.status!=MTLCommandBufferStatusCompleted) {
+                        status=BS_ERR_METAL_ERROR; NSLog(@"[M5Lab] Metal fence: %@",b.error);
+                    }
+                }
+                ssize_t n;
+                do { n=write(writer,&status,sizeof(status)); } while(n<0 && errno==EINTR);
+                if(n!=(ssize_t)sizeof(status) && errno!=EPIPE)
+                    fprintf(stderr,"[M5Lab] fence status write failed: %d\n",errno);
+                close(writer); // a short write is treated as failure by the client
+            }});
+            bs_make_resp_hdr(hdr,out_hdr,BS_FENCE_PENDING,0); return 0;
+        }
+
         if (cmd == BS_CMD_STREAM_SYNC) {
             if (payload_len < sizeof(BsStreamOpReq)) {
                 bs_make_resp_hdr(hdr, out_hdr, BS_ERR_INVALID_ARGUMENT, 0);
@@ -1857,13 +1960,22 @@ extern "C" int bs_metal_handle_request_for_client(
             }
             auto sit = ctx->streams.find(req->stream_id);
             if (sit == ctx->streams.end()) sit = ctx->streams.find(0);
+            // A later signal on an unrelated queue must never satisfy this wait.
+            auto &timeline=sit->second.timeline;
+            if (!timeline) timeline=[ctx->device newEvent];
+            if (!timeline) {
+                pthread_mutex_unlock(&ctx->lock);
+                bs_make_resp_hdr(hdr,out_hdr,BS_ERR_METAL_ERROR,0); return 0;
+            }
+            eit->second.timeline=timeline;
+            eit->second.failed=false;
             id<MTLCommandBuffer> cb = sit->second.last_cmd_buf;
             uint64_t cb_tag = sit->second.last_cmd_buf_tag;
             if (!cb) {
                 cb = [sit->second.queue commandBuffer];
                 uint64_t seq = ctx->next_shared_event_val++;
                 cb_tag = ctx->next_cmd_buf_tag++;
-                [cb encodeSignalEvent:ctx->shared_event value:seq];
+                [cb encodeSignalEvent:timeline value:seq];
                 [cb commit];
                 sit->second.last_cmd_buf = cb;
                 sit->second.last_cmd_buf_tag = cb_tag;
@@ -1872,7 +1984,7 @@ extern "C" int bs_metal_handle_request_for_client(
                 uint64_t seq = ctx->next_shared_event_val++;
                 uint64_t marker_tag = ctx->next_cmd_buf_tag++;
                 id<MTLCommandBuffer> marker = [sit->second.queue commandBuffer];
-                [marker encodeSignalEvent:ctx->shared_event value:seq];
+                [marker encodeSignalEvent:timeline value:seq];
                 [marker commit];
                 sit->second.last_cmd_buf = marker;
                 sit->second.last_cmd_buf_tag = marker_tag;
@@ -2014,7 +2126,7 @@ extern "C" int bs_metal_handle_request_for_client(
             auto eit = ctx->events.find(req->event_id);
             if (eit != ctx->events.end() && eit->second.recorded_seq > 0) {
                 id<MTLCommandBuffer> cb = [sit->second.queue commandBuffer];
-                [cb encodeWaitForEvent:ctx->shared_event value:eit->second.recorded_seq];
+                [cb encodeWaitForEvent:eit->second.timeline value:eit->second.recorded_seq];
                 [cb commit];
                 sit->second.last_cmd_buf = cb;
                 sit->second.last_cmd_buf_tag = ctx->next_cmd_buf_tag++;
@@ -2038,6 +2150,9 @@ extern "C" int bs_metal_handle_request_for_client(
             id<MTLComputeCommandEncoder> cenc = nil;
             id<MTLBlitCommandEncoder> benc = nil;
             bool residency_bound = false;
+            // Tracked scratch belongs to this batch; never share across streaming queues.
+            id<MTLBuffer> radix_scratch = nil;
+            unsigned draw_grid=0;
 
             size_t off = sizeof(BsBatchHeader);
             uint32_t err_code = BS_OK;
@@ -2058,6 +2173,25 @@ extern "C" int bs_metal_handle_request_for_client(
                     if (kit == ctx->kernels.end()) {
                         err_code = BS_ERR_NOT_FOUND;
                         break;
+                    }
+                    const int radix = bs_radix_kind(kit->second.name);
+                    if (radix >= 0 && !getenv("BAMBUSCAN_DISABLE_RADIX")) {
+                        if (cenc) { [cenc endEncoding]; cenc=nil; }
+                        if (benc) { [benc endEncoding]; benc=nil; }
+                        residency_bound=false;
+                        err_code=bs_encode_radix(ctx,cb,client_id,radix,kit->second,op,pbytes,radix_scratch);
+                        if (err_code!=BS_OK) {
+                            fprintf(stderr,"[M5Lab] radix rejected stage=%d status=%u grid=%u block=%u bytes=%u argc=%u\n",
+                                radix,err_code,op->grid_x,op->block_x,op->param_bytes_len,op->arg_count);
+                            break; // Never fall back to a spinning kernel after recognizing this ABI.
+                        }
+                        continue;
+                    }
+                    if (kit->second.name.find("11UniqueAgent") != std::string::npos) {
+                        if (cenc) { [cenc endEncoding]; cenc=nil; }
+                        if (benc) { [benc endEncoding]; benc=nil; }
+                        residency_bound=false;
+                        if (bs_encode_unique(ctx,cb,kit->second,op,pbytes)) continue;
                     }
                     if (!kit->second.pso && !bs_ensure_kernel_pso_locked(ctx, kit->second)) {
                         err_code = BS_ERR_COMPILE_FAILED;
@@ -2098,11 +2232,17 @@ extern "C" int bs_metal_handle_request_for_client(
 
                     id<MTLBuffer> lmemBuf = ctx->dummy_const_buf;
                     if (k.local_bytes > 0) {
-                        uint64_t grid_threads = (uint64_t)gx * (uint64_t)gy * (uint64_t)gz *
-                                                (uint64_t)bx * (uint64_t)by * (uint64_t)bz;
-                        uint64_t need_lmem = bs_align_up_64(grid_threads * (uint64_t)k.local_bytes, 4096);
+                        uint64_t need_lmem = k.local_bytes;
+                        for (uint32_t dim : {gx,gy,gz,bx,by,bz}) {
+                            if (need_lmem > (UINT64_MAX-4095) / dim) { err_code=BS_ERR_OUT_OF_MEMORY; break; }
+                            need_lmem *= dim;
+                        }
+                        if (err_code!=BS_OK) break;
+                        need_lmem = bs_align_up_64(need_lmem,4096);
                         if (need_lmem > kMaxRetainedSpillBytes) {
-                            lmemBuf = [ctx->device newBufferWithLength:(NSUInteger)need_lmem
+                            lmemBuf = bs_fusion_scratch(ctx,sit->second,client_id,k,need_lmem);
+                            if (!lmemBuf)
+                                lmemBuf = [ctx->device newBufferWithLength:(NSUInteger)need_lmem
                                                                options:MTLResourceStorageModeShared];
                         } else {
                             if (!ctx->spill_lmem_buf || ctx->spill_lmem_buf.length < need_lmem) {
@@ -2118,6 +2258,17 @@ extern "C" int bs_metal_handle_request_for_client(
                     }
 
                     if (benc) { [benc endEncoding]; benc = nil; residency_bound = false; }
+                    if (k.native_draw) {
+                        if (cenc) { [cenc endEncoding]; cenc=nil; }
+                        residency_bound=false;
+                        err_code=bs_draw_snapshot(ctx,client_id,sit->second,cb,k,op,pbytes);
+                        if(err_code!=BS_OK) {
+                            fprintf(stderr,"[M5Lab] draw rejected kind=%u err=%u args=%u bytes=%u\n",
+                                    k.native_draw,err_code,op->arg_count,op->param_bytes_len);
+                            break;
+                        }
+                        draw_grid=op->grid_x;
+                    }
                     if (!cenc) { cenc = [cb computeCommandEncoder]; }
                     if (!residency_bound) {
                         MTLResourceUsage rw = MTLResourceUsageRead | MTLResourceUsageWrite;
@@ -2163,6 +2314,7 @@ extern "C" int bs_metal_handle_request_for_client(
                     [cenc setBuffer:ctx->locks_buf offset:0 atIndex:3];
                     [cenc setBuffer:spillBuf offset:0 atIndex:4];
                     [cenc setBuffer:lmemBuf offset:0 atIndex:5];
+                    if(k.native_draw) [cenc setBuffer:sit->second.draw_prior offset:0 atIndex:7];
                     if (k.vft) {
                         [cenc setVisibleFunctionTable:k.vft atBufferIndex:6];
                     }
@@ -2223,6 +2375,15 @@ extern "C" int bs_metal_handle_request_for_client(
                 bs_make_resp_hdr(hdr, out_hdr, err_code, 0);
                 pthread_mutex_unlock(&ctx->lock);
                 return 0;
+            }
+            if(draw_grid) {
+                const double t0=bs_now_ms();
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> done){
+                    double wall=bs_now_ms()-t0, gpu=1000.*(done.GPUEndTime-done.GPUStartTime);
+                    if(wall>=100. || done.status==MTLCommandBufferStatusError)
+                        fprintf(stderr,"[M5Lab] draw completion grid=%u wall_ms=%.3f gpu_ms=%.3f error=%ld\n",
+                                draw_grid,wall,gpu,(long)done.error.code);
+                }];
             }
             [cb commit];
             bs_note_gpu_activity(ctx);

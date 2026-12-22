@@ -9,7 +9,7 @@ import tempfile
 
 
 DLL = Path.home() / (
-    "Library/Application Support/BambuScan/WinePrefix/drive_c/BambuScan/userinterface_b.dll"
+    "Library/Application Support/BambuScanM5Lab/WinePrefix/drive_c/BambuScan/userinterface_b.dll"
 )
 ORIGINAL_SHA256 = "c85c9d5fa36e742971fa25f7c782cf092ef019bdd1c541eebe9b0f5d0676d42a"
 STARTUP_DIALOG_BRANCH = 0x262FB2 - 0x1000 + 0x400

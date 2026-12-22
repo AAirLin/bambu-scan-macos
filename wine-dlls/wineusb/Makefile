@@ -22,7 +22,7 @@ $(WIN_DIR) $(UNIX_DIR):
 	mkdir -p $@
 
 # Kernel driver: native subsystem, DriverEntry entry point, no CRT startup.
-$(PE_SYS): wineusb.c unixlib.h bs_usb_ioctl.h ../cudart64_12/patch_wine_builtin.py | $(WIN_DIR)
+$(PE_SYS): wineusb.c pdo_lock.h unixlib.h bs_usb_ioctl.h ../cudart64_12/patch_wine_builtin.py | $(WIN_DIR)
 	$(CC_PE) $(CFLAGS_PE) -shared -nostartfiles -Wl,--subsystem,native -Wl,-e,DriverEntry \
 		wineusb.c -lntoskrnl -lntdll -lmsvcrt -o $@
 	python3 ../cudart64_12/patch_wine_builtin.py $@

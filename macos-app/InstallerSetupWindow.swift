@@ -106,7 +106,7 @@ final class InstallerSetupWindowController: NSWindowController {
 
         let titleLabel = NSTextField(labelWithString: "Welcome to Bambu Scan for macOS")
         titleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
-        let subtitleLabel = NSTextField(wrappingLabelWithString: "Apple Silicon Metal 3 port • Confined to ~/Library/Application Support/BambuScan")
+        let subtitleLabel = NSTextField(wrappingLabelWithString: "Apple Silicon Metal 3 port • Confined to ~/Library/Application Support/BambuScanM5Lab")
         subtitleLabel.font = .systemFont(ofSize: 12)
         subtitleLabel.textColor = .secondaryLabelColor
 

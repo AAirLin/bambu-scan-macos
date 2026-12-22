@@ -39,7 +39,7 @@ static DRIVER_OBJECT *driver_obj;
 static DEVICE_OBJECT *bus_fdo, *bus_pdo;
 static struct pdo *hub;
 static LIST_ENTRY pdo_list;
-static KMUTEX pdo_lock;
+#include "pdo_lock.h"
 static LONG64 next_xid;
 
 /* ---- unix calls ---- */
@@ -67,9 +67,6 @@ static NTSTATUS unix_call(enum bs_usb_func func, void *args)
 {
     return unix_dispatcher(unix_handle, func, args);
 }
-
-static void lock(void) { KeWaitForSingleObject(&pdo_lock, Executive, KernelMode, FALSE, NULL); }
-static void unlock(void) { KeReleaseMutex(&pdo_lock, FALSE); }
 
 /* ---- IDs ---- */
 
@@ -667,7 +664,6 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 
     driver_obj = driver;
     InitializeListHead(&pdo_list);
-    KeInitializeMutex(&pdo_lock, 0);
     driver->DriverExtension->AddDevice = add_device;
     driver->DriverUnload = driver_unload;
     driver->MajorFunction[IRP_MJ_PNP] = dispatch_pnp;

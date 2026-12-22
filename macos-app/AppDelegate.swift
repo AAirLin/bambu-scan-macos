@@ -13,8 +13,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var wineLaunched = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Ensure Launch Services knows this bundle handles bambu-scan:// even when run outside /Applications.
-        LSRegisterURL(Bundle.main.bundleURL as CFURL, true)
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: "io.github.bambus1.macport").isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "请先保存项目并退出原版 Bambu Scan"
+            alert.informativeText = "请勿同时使用两个版本连接扫描仪。测试版使用独立的项目目录。"
+            alert.addButton(withTitle: "关闭测试版")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            exit(0)
+        }
+        // Refresh the login URL handler even when installed outside /Applications.
+        let registration = LSRegisterURL(Bundle.main.bundleURL as CFURL, true)
+        if registration != noErr {
+            NSLog("[M5Lab] Login URL registration failed: %d", registration)
+        }
+        // Pin the display mode before offering preferences for the next launch.
+        _ = WineManager.shared
+
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleLocationAuthChanged),
@@ -187,11 +202,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
 
-        let appMenu = NSMenu(title: "Bambu Scan (macport)")
+        let appMenu = NSMenu(title: "Bambu Scan M5 Lab")
         appMenu.delegate = self
         appMenu.addItem(withTitle: "Open Shared Exports Folder (D:\\)", action: #selector(openSharedExportsFolder), keyEquivalent: "d")
         appMenu.addItem(withTitle: "Open Logs Folder", action: #selector(openLogsFolder), keyEquivalent: "l")
         appMenu.addItem(NSMenuItem.separator())
+        addDisplayChoice(to: appMenu)
         let locationItem = appMenu.addItem(withTitle: locationMenuTitle(), action: #selector(manageLocationPermission), keyEquivalent: "")
         locationItem.target = self
         appLocationMenuItem = locationItem
@@ -199,7 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         appMenu.addItem(withTitle: "Clear Metal Shader Cache", action: #selector(clearMetalShaderCache), keyEquivalent: "")
         appMenu.addItem(withTitle: "Reset / Remove App Data...", action: #selector(resetAppData), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "Quit Bambu Scan (macport)", action: #selector(quitBambuScan), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit Bambu Scan M5 Lab", action: #selector(quitBambuScan), keyEquivalent: "q")
 
         appMenuItem.submenu = appMenu
         NSApp.mainMenu = mainMenu
@@ -208,8 +224,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func buildStatusMenuBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "cube.transparent", accessibilityDescription: "Bambu Scan (macport)")
-            button.toolTip = "Bambu Scan (macport)"
+            button.image = NSImage(systemSymbolName: "cube.transparent", accessibilityDescription: "Bambu Scan M5 Lab")
+            button.toolTip = "Bambu Scan M5 Lab"
         }
 
         let menu = NSMenu()
@@ -217,6 +233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Open Shared Exports Folder (D:\\)", action: #selector(openSharedExportsFolder), keyEquivalent: "")
         menu.addItem(withTitle: "Open Logs Folder", action: #selector(openLogsFolder), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
+        addDisplayChoice(to: menu)
         let locationItem = menu.addItem(withTitle: locationMenuTitle(), action: #selector(manageLocationPermission), keyEquivalent: "")
         locationItem.target = self
         statusLocationMenuItem = locationItem
@@ -224,9 +241,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Clear Metal Shader Cache", action: #selector(clearMetalShaderCache), keyEquivalent: "")
         menu.addItem(withTitle: "Reset / Remove App Data...", action: #selector(resetAppData), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "Quit Bambu Scan (macport)", action: #selector(quitBambuScan), keyEquivalent: "")
+        menu.addItem(withTitle: "Quit Bambu Scan M5 Lab", action: #selector(quitBambuScan), keyEquivalent: "")
         item.menu = menu
         statusItem = item
+    }
+
+    private func addDisplayChoice(to menu: NSMenu) {
+        let item = menu.addItem(withTitle: "高清显示（Retina 2×，重启应用生效）", action: #selector(toggleRetina(_:)), keyEquivalent: "")
+        item.target = self
+        item.toolTip = "取消勾选可降低预览负载，不改变扫描精度。"
+        updateDisplayChoice(item)
+    }
+
+    private func updateDisplayChoice(_ item: NSMenuItem) {
+        item.state = UserDefaults.standard.bool(forKey: WineManager.lowResKey) ? .off : .on
+    }
+
+    @objc private func toggleRetina(_ sender: NSMenuItem) {
+        UserDefaults.standard.set(sender.state == .on, forKey: WineManager.lowResKey)
+        updateDisplayChoice(sender)
     }
 
     private func locationMenuTitle() -> String {
@@ -243,6 +276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        for item in menu.items where item.action == #selector(toggleRetina(_:)) { updateDisplayChoice(item) }
         updateLocationMenuItems()
     }
 
@@ -286,7 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Reset & Remove All Bambu Scan App Data?"
-        alert.informativeText = "This shuts down Wine and the Metal compute engine and deletes ~/Library/Application Support/BambuScan/, including saved projects and exports. Before resetting, back up each complete project folder from WinePrefix/drive_c/users/<username>/Documents/BambuScan/Projects/ and any files you need from SharedExports/ and UserFiles/."
+        alert.informativeText = "This shuts down Wine and the Metal compute engine and deletes ~/Library/Application Support/BambuScanM5Lab/, including saved projects and exports. Before resetting, back up each complete project folder from WinePrefix/drive_c/users/<username>/Documents/BambuScan/Projects/ and any files you need from SharedExports/ and UserFiles/."
         alert.addButton(withTitle: "Remove App Data & Quit")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }

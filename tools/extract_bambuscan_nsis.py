@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Clean, non-executing NSIS 3.x extractor for Bambu Scan Windows installer.
-Extracts application files into ~/Library/Application Support/BambuScan/ExtractedApp
+Extracts application files into ~/Library/Application Support/BambuScanM5Lab/ExtractedApp
 while skipping TempFile/Driven (Windows drivers/VC++ redist), Drivers/, and $PLUGINSDIR/.
 Never commits or places proprietary assets inside the git repository.
 """
@@ -152,7 +152,7 @@ def extract_installer(installer_path: Path, dest_dir: Path, verify_sha: bool = T
 
 
 def main() -> int:
-    default_out = Path.home() / "Library" / "Application Support" / "BambuScan" / "ExtractedApp"
+    default_out = Path.home() / "Library" / "Application Support" / "BambuScanM5Lab" / "ExtractedApp"
     ap = argparse.ArgumentParser(description="Extract Bambu Scan NSIS installer cleanly (no drivers).")
     ap.add_argument("installer", type=Path, help="Path to Bambu_Scan_01.00.00.50_public_win64.exe")
     ap.add_argument("-o", "--out", type=Path, default=default_out, help="Destination directory")

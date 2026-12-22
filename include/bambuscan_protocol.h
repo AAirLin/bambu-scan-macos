@@ -35,6 +35,9 @@ enum BsCommandType {
     BS_CMD_STREAM_DESTROY        = 31,
     BS_CMD_STREAM_SYNC           = 32,
     BS_CMD_DEVICE_SYNC           = 33,
+    BS_CMD_FENCE_DEVICE          = 34,
+    BS_CMD_FENCE_STREAM          = 35,
+    BS_CMD_FENCE_EVENT           = 36,
     BS_CMD_EVENT_CREATE          = 40,
     BS_CMD_EVENT_DESTROY         = 41,
     BS_CMD_EVENT_RECORD          = 42,
@@ -82,7 +85,8 @@ enum BsErrorCode {
     BS_ERR_NOT_SUPPORTED     = 6,
     BS_ERR_UNSUPPORTED_PTX   = 7,
     BS_ERR_IO                = 8,
-    BS_ERR_WLAN_ERROR        = 9
+    BS_ERR_WLAN_ERROR        = 9,
+    BS_FENCE_PENDING         = 10 /* SCM_RIGHTS: read one uint32_t completion status */
 };
 
 /* Surface / texture descriptor shared across host & MSL (fixed 64 bytes) */

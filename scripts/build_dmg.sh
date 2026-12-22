@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="0.1.2"
-APP_NAME="Bambu Scan (macport).app"
+APP_NAME="Bambu Scan M5 Lab.app"
 DIST_DIR="$ROOT/dist"
 BUILD_DIR="$ROOT/build"
 APP_DIR="$DIST_DIR/$APP_NAME"
@@ -12,7 +12,7 @@ DMG_STAGE="$BUILD_DIR/dmg-staging"
 SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 ALLOW_PARTIAL="${ALLOW_PARTIAL:-0}"
 
-WINE_SRC_DEFAULT="$HOME/Library/Application Support/BambuScan/BuildCache/Wine/Wine Stable.app/Contents/Resources/wine"
+WINE_SRC_DEFAULT="$HOME/Library/Application Support/BambuScanM5Lab/BuildCache/Wine/Wine Stable.app/Contents/Resources/wine"
 WINE_SRC="${BAMBUSCAN_WINE_SRC:-$WINE_SRC_DEFAULT}"
 if [[ ! -d "$WINE_SRC" && -d "/Applications/Wine Stable.app/Contents/Resources/wine" ]]; then
   WINE_SRC="/Applications/Wine Stable.app/Contents/Resources/wine"
@@ -127,10 +127,10 @@ fi
 
 echo "==> Signing native arm64 executables and outer .app bundle"
 if [[ -f "$APP_DIR/Contents/MacOS/bambuscan-ptx-compile" ]]; then
-  codesign --force --sign "$SIGN_IDENTITY" --identifier io.github.bambus1.macport.ptx-compile --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/bambuscan-ptx-compile"
+  codesign --force --sign "$SIGN_IDENTITY" --identifier local.bambuscan.m5lab.ptx-compile --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/bambuscan-ptx-compile"
 fi
 if [[ -f "$APP_DIR/Contents/MacOS/bambuscan-engine" ]]; then
-  codesign --force --sign "$SIGN_IDENTITY" --identifier io.github.bambus1.macport.engine --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/bambuscan-engine"
+  codesign --force --sign "$SIGN_IDENTITY" --identifier local.bambuscan.m5lab.engine --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/bambuscan-engine"
 fi
 codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR/Contents/MacOS/BambuScanLauncher"
 codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$ROOT/packaging/BambuScan.entitlements" "$APP_DIR"
@@ -142,7 +142,7 @@ ditto "$APP_DIR" "$DMG_STAGE/$APP_NAME"
 ln -s /Applications "$DMG_STAGE/Applications"
 rm -f "$DMG_PATH"
 hdiutil create \
-  -volname "Bambu Scan (macport) $VERSION" \
+  -volname "Bambu Scan M5 Lab $VERSION" \
   -srcfolder "$DMG_STAGE" \
   -ov \
   -format UDZO \

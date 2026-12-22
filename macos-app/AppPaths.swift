@@ -1,7 +1,7 @@
 import Foundation
 
 /// Centralizes all mutable and bundled filesystem paths for Bambu Scan.
-/// All user/runtime mutable state is strictly confined to `~/Library/Application Support/BambuScan/`.
+/// All user/runtime mutable state is strictly confined to `~/Library/Application Support/BambuScanM5Lab/`.
 struct AppPaths: Sendable {
     static let shared = AppPaths()
 
@@ -37,7 +37,7 @@ struct AppPaths: Sendable {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Application Support", isDirectory: true)
 
-        baseDir = appSupport.appendingPathComponent("BambuScan", isDirectory: true)
+        baseDir = appSupport.appendingPathComponent("BambuScanM5Lab", isDirectory: true)
         winePrefixDir = baseDir.appendingPathComponent("WinePrefix", isDirectory: true)
         extractedAppDir = winePrefixDir
             .appendingPathComponent("drive_c", isDirectory: true)
@@ -66,7 +66,7 @@ struct AppPaths: Sendable {
             FileManager.default.fileExists(atPath: bambuScanExe.path)
     }
 
-    /// Creates all confined runtime directories inside `~/Library/Application Support/BambuScan/`.
+    /// Creates all confined runtime directories inside `~/Library/Application Support/BambuScanM5Lab/`.
     func ensureBaseDirectories() throws {
         let fm = FileManager.default
         let dirs = [

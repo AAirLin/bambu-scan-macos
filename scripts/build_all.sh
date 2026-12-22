@@ -104,7 +104,7 @@ file "$BIN_DIR/BambuScanLauncher"
 echo "==> [4/4] Building Wine PE64 .dlls and Unix .so modules"
 if [[ -d "$ROOT/wine-dlls" ]]; then
   # Put bundled Wine bin on PATH if present so winegcc/winebuild are discovered
-  WINE_CACHE_BIN="$HOME/Library/Application Support/BambuScan/BuildCache/Wine/Wine Stable.app/Contents/Resources/wine/bin"
+  WINE_CACHE_BIN="$HOME/Library/Application Support/BambuScanM5Lab/BuildCache/Wine/Wine Stable.app/Contents/Resources/wine/bin"
   if [[ -d "$WINE_CACHE_BIN" ]]; then
     export PATH="$WINE_CACHE_BIN:$PATH"
   fi

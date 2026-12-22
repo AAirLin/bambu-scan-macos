@@ -4,6 +4,7 @@
 #include "bambuscan_unix_ipc.h"
 
 #include <ctype.h>
+#include <poll.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
@@ -117,7 +118,57 @@ typedef struct HostRegRec {
     uint64_t dev_ptr;
 } HostRegRec;
 
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+// Fair hand-off as in upstream PR 26; use a separate mutex so the fallback stays valid.
+#include <fcntl.h>
+#include <time.h>
+#include <stdarg.h>
+static pthread_mutex_t fallback_lock = PTHREAD_MUTEX_INITIALIZER, fair_lock;
+static pthread_mutex_t *selected_lock = &fallback_lock;
+#define g_lock (*selected_lock)
+#define BS_ROWS 512
+#define BS_COLS 256
+static char *flight;
+static unsigned long long seq;
+static inline uint64_t now_us(void) {return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)/1000;}
+__attribute__((constructor)) static void lab_init(void) {
+    pthread_mutexattr_t a;
+    if (!pthread_mutexattr_init(&a)) {
+        if (!pthread_mutexattr_setpolicy_np(&a, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP) &&
+            !pthread_mutex_init(&fair_lock,&a)) selected_lock=&fair_lock;
+        pthread_mutexattr_destroy(&a);
+    }
+    const char *path=getenv("BAMBUSCAN_M5_DIAG");
+    if (!path || !*path) return;
+    int fd=open(path,O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW|O_RDWR,0600);
+    if (fd<0) return;
+    if (!ftruncate(fd,BS_ROWS*BS_COLS)) {
+        void *m=mmap(NULL,BS_ROWS*BS_COLS,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        if(m!=MAP_FAILED) {flight=m;memset(flight,' ',BS_ROWS*BS_COLS);
+            for(int i=0;i<BS_ROWS;i++) flight[i*BS_COLS+BS_COLS-1]='\n';}
+    }
+    close(fd);
+    fprintf(stderr,"[M5Lab] bridge lock=%s; memset=stream-fence; diagnostic ring=%s\n",selected_lock==&fair_lock?"fair":"fallback",flight?"on":"off");
+}
+// All rows are written under g_lock. Do not record buffers, scanner IDs or project paths.
+static void record_event(const char *fmt,...) {
+    if(!flight) return;
+    char row[BS_COLS]; unsigned long long n=++seq;
+    int off=snprintf(row,sizeof(row),"%012llu t=%llu ",n,(unsigned long long)now_us());
+    va_list args; va_start(args,fmt); vsnprintf(row+off, sizeof(row)-off,fmt,args); va_end(args);
+    size_t used=strlen(row); memset(row+used,' ',BS_COLS-used); row[BS_COLS-1]='\n';
+    memcpy(flight+((n-1)%BS_ROWS)*BS_COLS,row,BS_COLS);
+}
+static int timed_call(BsIpcClient *c, uint32_t cmd, const void *req, uint32_t len, uint32_t *status, void **resp, uint32_t *rlen, int *fd) {
+    if(!flight) return bs_ipc_call(c,cmd,req,len,status,resp,rlen,fd);
+    record_event("begin cmd=%u bytes=%u",cmd,len);
+    uint64_t start=now_us();
+    int rc=bs_ipc_call(c,cmd,req,len,status,resp,rlen,fd);
+    uint64_t elapsed=now_us()-start;
+    record_event("end cmd=%u us=%llu rc=%d",cmd,(unsigned long long)elapsed,rc);
+    if(elapsed>=250000) fprintf(stderr,"[M5Lab] slow IPC cmd=%u ms=%llu rc=%d\n",cmd,(unsigned long long)(elapsed/1000),rc);
+    return rc;
+}
+
 static BsIpcClient g_ipc = { PTHREAD_MUTEX_INITIALIZER, -1, 0 };
 static int g_initialized = 0;
 static BsInitResp g_init_resp;
@@ -390,7 +441,7 @@ static int flush_batch_locked(StreamBatch *sb, int sync_after) {
     hdr->sync_after = sync_after ? 1u : 0u;
 
     uint32_t st = BS_ERR_IO;
-    int rc = bs_ipc_call(&g_ipc, BS_CMD_LAUNCH_BATCH, sb->buf, (uint32_t)sb->len, &st, NULL, NULL, NULL);
+    int rc = timed_call(&g_ipc, BS_CMD_LAUNCH_BATCH, sb->buf, (uint32_t)sb->len, &st, NULL, NULL, NULL);
     if (rc != 0 || st != 0) CUDA_TRACE("batch stream=%#llx ops=%u failed: ipc_rc=%d status=%u\n",
                                        (unsigned long long)sb->stream_id, sb->op_count, rc, st);
     sb->len = sizeof(BsBatchHeader);
@@ -410,7 +461,7 @@ static int flush_stream_locked(uint64_t stream_id, int sync_after) {
     if (sync_after) {
         BsStreamOpReq req = { stream_id };
         uint32_t st = BS_ERR_IO;
-        if (bs_ipc_call(&g_ipc, BS_CMD_STREAM_SYNC, &req, sizeof(req), &st, NULL, NULL, NULL) != 0) {
+        if (timed_call(&g_ipc, BS_CMD_STREAM_SYNC, &req, sizeof(req), &st, NULL, NULL, NULL) != 0) {
             return BS_CUDA_ERROR_LAUNCH_FAILED;
         }
         return map_bs_err(st);
@@ -427,7 +478,7 @@ static int flush_all_streams_locked(int sync_after) {
     }
     if (sync_after) {
         uint32_t st = BS_ERR_IO;
-        if (bs_ipc_call(&g_ipc, BS_CMD_DEVICE_SYNC, NULL, 0, &st, NULL, NULL, NULL) != 0) {
+        if (timed_call(&g_ipc, BS_CMD_DEVICE_SYNC, NULL, 0, &st, NULL, NULL, NULL) != 0) {
             return BS_CUDA_ERROR_LAUNCH_FAILED;
         }
         return map_bs_err(st);
@@ -843,6 +894,9 @@ static int unix_memcpy_2d(void *args) {
     return 0;
 }
 
+// Enters with g_lock held. Releases it only AFTER capturing the target fence.
+static int wait_fence_and_unlock(uint64_t handle, uint32_t cmd);
+
 static int unix_memset(void *args) {
     CudartMemsetArgs *a = (CudartMemsetArgs *)args;
     pthread_mutex_lock(&g_lock);
@@ -864,7 +918,14 @@ static int unix_memset(void *args) {
         memcpy(sb->buf + sb->len, &op, sizeof(op));
         sb->len += sizeof(op);
         sb->op_count++;
-        if (!a->is_async) {
+        if (!a->is_async && a->stream_handle == 0) {
+            // A synchronous cudaMemset behind a busy draw used to wait on the IPC
+            // reader *and* the process-wide lock. Submit in order and snapshot
+            // stream 0 while locked. Only the caller waits for the status word;
+            // no CPU access to the slab or StreamBatch occurs after unlocking.
+            a->cuda_err = wait_fence_and_unlock(0, BS_CMD_FENCE_STREAM);
+            return 0;
+        } else if (!a->is_async) {
             err = flush_batch_locked(sb, 1);
         } else if (sb->op_count >= BATCH_MAX_OPS || sb->len >= BATCH_MAX_BYTES) {
             err = flush_batch_locked(sb, 0);
@@ -1246,6 +1307,7 @@ static int unix_launch_kernel(void *args) {
     CudartLaunchArgs *a = (CudartLaunchArgs *)args;
     pthread_mutex_lock(&g_lock);
     KernelRec *kr = lookup_kernel_by_host(a->func);
+    if(flight && kr && kr->name) record_event("kernel stream=%llx grid=%ux%ux%u block=%ux%ux%u %.145s", (unsigned long long)a->stream_handle, a->grid_x,a->grid_y,a->grid_z,a->block_x,a->block_y,a->block_z,kr->name);
     CUDA_TRACE("launch %s grid=%ux%ux%u block=%ux%ux%u smem=%llu stream=%#llx%s\n",
                kr ? kr->name : "<unregistered>", a->grid_x, a->grid_y, a->grid_z, a->block_x, a->block_y,
                a->block_z, (unsigned long long)a->shared_mem_bytes, (unsigned long long)a->stream_handle,
@@ -1413,19 +1475,51 @@ static int unix_stream_destroy(void *args) {
     return 0;
 }
 
-static int unix_stream_sync(void *args) {
-    CudartStreamArgs *a = (CudartStreamArgs *)args;
+// Only pure synchronization may release g_lock. Copy/free operations must still
+// hold it while inspecting allocations and performing host-side memory operations.
+static int wait_fence(uint64_t handle, uint32_t cmd) {
     pthread_mutex_lock(&g_lock);
-    a->cuda_err = flush_stream_locked(a->stream_handle, 1);
+    return wait_fence_and_unlock(handle,cmd);
+}
+
+static int wait_fence_and_unlock(uint64_t handle, uint32_t cmd) {
+    int fd=-1;
+    uint32_t st=BS_ERR_IO;
+    bool all=cmd==BS_CMD_FENCE_DEVICE, stream=cmd==BS_CMD_FENCE_STREAM;
+    int err=stream ? flush_stream_locked(handle,0) : flush_all_streams_locked(0);
+    if (!err) {
+        int rc=timed_call(&g_ipc,cmd,all?NULL:&handle,all?0:sizeof(handle),&st,NULL,NULL,&fd);
+        if (rc!=0) err=BS_CUDA_ERROR_LAUNCH_FAILED;
+        else if (st==BS_ERR_NOT_SUPPORTED) {
+            uint32_t legacy=all?BS_CMD_DEVICE_SYNC:(stream?BS_CMD_STREAM_SYNC:BS_CMD_EVENT_SYNC);
+            rc=timed_call(&g_ipc,legacy,all?NULL:&handle,all?0:sizeof(handle),&st,NULL,NULL,NULL);
+            err=rc?BS_CUDA_ERROR_LAUNCH_FAILED:map_bs_err(st);
+        } else if (st!=BS_FENCE_PENDING) err=map_bs_err(st);
+    }
     pthread_mutex_unlock(&g_lock);
+    if (!err && st==BS_FENCE_PENDING) {
+        if (fd<0) return BS_CUDA_ERROR_LAUNCH_FAILED;
+        uint64_t start=now_us();
+        struct pollfd f={.fd=fd,.events=POLLIN};
+        if (poll(&f,1,2000)==0)
+            fprintf(stderr,"[M5Lab] Metal fence pending >2s cmd=%u handle=%llu\n",cmd,(unsigned long long)handle);
+        if (bs_ipc_read_exact(fd,&st,sizeof(st))!=0 || st!=BS_OK) err=BS_CUDA_ERROR_LAUNCH_FAILED;
+        uint64_t us=now_us()-start;
+        if (us>=250000 || err) fprintf(stderr,"[M5Lab] Metal fence ms=%llu error=%d\n",(unsigned long long)(us/1000),err);
+    }
+    if (fd>=0) close(fd);
+    return err;
+}
+
+static int unix_stream_sync(void *args) {
+    CudartStreamArgs *a=(CudartStreamArgs *)args;
+    a->cuda_err=wait_fence(a->stream_handle,BS_CMD_FENCE_STREAM);
     return 0;
 }
 
 static int unix_device_sync(void *args) {
-    CudartStreamArgs *a = (CudartStreamArgs *)args;
-    pthread_mutex_lock(&g_lock);
-    a->cuda_err = flush_all_streams_locked(1);
-    pthread_mutex_unlock(&g_lock);
+    CudartStreamArgs *a=(CudartStreamArgs *)args;
+    a->cuda_err=wait_fence(0,BS_CMD_FENCE_DEVICE);
     return 0;
 }
 
@@ -1483,13 +1577,7 @@ static int unix_event_record(void *args) {
 
 static int unix_event_sync(void *args) {
     CudartEventArgs *a = (CudartEventArgs *)args;
-    pthread_mutex_lock(&g_lock);
-    flush_all_streams_locked(0);
-    BsEventOpReq req = { a->event_handle };
-    uint32_t st = BS_ERR_IO;
-    int rc = bs_ipc_call(&g_ipc, BS_CMD_EVENT_SYNC, &req, sizeof(req), &st, NULL, NULL, NULL);
-    a->cuda_err = (rc != 0) ? BS_CUDA_ERROR_LAUNCH_FAILED : map_bs_err(st);
-    pthread_mutex_unlock(&g_lock);
+    a->cuda_err=wait_fence(a->event_handle,BS_CMD_FENCE_EVENT);
     return 0;
 }
 

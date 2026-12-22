@@ -108,7 +108,7 @@ enum CLIHandler {
             [--no-verify]                Skip SHA-256 verification
             [--skip-firmware]            Skip extracting offline OTA firmware zips into ProgramData
           --headless-smoke               Run preflight, start engine, init Wine prefix, smoke check, exit
-          --reset-app-data               Shut down Wine/engine and delete ~/Library/Application Support/BambuScan/
+          --reset-app-data               Shut down Wine/engine and delete ~/Library/Application Support/BambuScanM5Lab/
         """)
     }
 
