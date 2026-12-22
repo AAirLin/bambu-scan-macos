@@ -32,11 +32,14 @@ with tempfile.TemporaryDirectory() as root:
         '000000000515 partial',
     ]))
     (logs/'engine.log').write_text('[M5Lab] native draw ready: hidden\n[M5Lab] fusion scratch grow need=12 capacity=32 MiB\n')
-    (logs/'wine.log').write_text('[ScanPointCount] source=hidden count=1000003\nProgress Type: 12, Percentage: 26.25\n[M5Lab] Metal fence ms=2000 error=0\n[M5Lab] kd table budget mib=4096 of 18185\n')
+    (logs/'wine.log').write_text('[ScanPointCount] source=hidden count=1000003\nProgress Type: 12, Percentage: 26.25\n[M5Lab] Metal fence ms=2000 error=0\n[M5Lab] kd table budget mib=4096 of 18185\n'
+        '[M5Lab] mesh memory limit_mib=24576 used_mib=13217 swap_excluded_mib=4659\n'
+        '[2026-12-22 16:46:38.263] [error] [728] [MeshService.cpp:RefineMeshPreview:213] Refine mesh Preview failed, error: 8589930566\n')
     result = report(logs)
     assert result['seq'] == 514 and result['last_kernel'] == 'raycast'
     assert result['points'] == 1000003 and result['last_progress_pct'] == 26.25
-    assert result['kd_table_mib'] == 4096
+    assert result['kd_table_mib'] == 4096 and result['mesh_memory_errors'] == 1
+    assert (result['mesh_limit_mib'], result['mesh_used_mib'], result['swap_excluded_mib']) == (24576, 13217, 4659)
     assert result['fusion_pool_mib'] == 32 and result['max_logged_fence_ms'] == 2000
     assert result['native_draw_ready'] and not result['native_point_seen']
     assert not result['stamp_seen'] and not result['fusion_stack_seen']

@@ -170,6 +170,9 @@ def report(logs):
     state['ui_recoveries'] = wine.count('UI recovered, heartbeat_gap_ms:')
     for name, pattern, text in [
         ('kd_table_mib', r'\[M5Lab\] kd table budget mib=(\d+) of \d+', wine),
+        ('mesh_limit_mib', r'\[M5Lab\] mesh memory limit_mib=(\d+) used_mib=\d+', wine),
+        ('mesh_used_mib', r'\[M5Lab\] mesh memory limit_mib=\d+ used_mib=(\d+)', wine),
+        ('swap_excluded_mib', r'\[M5Lab\] mesh memory [^\n]*swap_excluded_mib=(\d+)', wine),
         ('fusion_pool_mib', r'fusion scratch grow need=\d+ capacity=(\d+) MiB', engine),
         ('points', r'\[ScanPointCount\][^\n]*? count=(\d+)', wine),
         ('last_progress_pct', r'Progress Type: \d+, Percentage: (\d+(?:\.\d+)?)', wine),
@@ -178,6 +181,8 @@ def report(logs):
         hits = re.findall(pattern, text)
         if hits:
             state[name] = float(hits[-1]) if '.' in hits[-1] else int(hits[-1])
+    # 8589930566 is the SDK's "not enough memory" from Mesh.dll (module 2, status -4026).
+    state['mesh_memory_errors'] = len(re.findall(r'Mesh\w*:\d+\][^\n]*failed, error: 8589930566', wine, re.I))
     fences = re.findall(r'\[M5Lab\] Metal fence ms=(\d+) error=\d+', wine)
     if fences:
         state['max_logged_fence_ms'] = max(map(int, fences))

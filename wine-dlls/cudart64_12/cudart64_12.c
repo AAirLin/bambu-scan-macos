@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "cudart_unixlib.h"
@@ -375,7 +376,72 @@ int CUDARTAPI cudaGetDeviceProperties_v2(void *prop, int device) {
 
 /* ---- Fatbin / Module Registration ---- */
 
+/* Mesh.dll refuses to simplify, refine or wrap unless  limit - (TotalPageFile - AvailPageFile)  leaves one
+ * or two GB. On Windows the bracket is committed memory. Wine on macOS adds the swap in use to it, and macOS
+ * keeps gigabytes there long after the pressure is gone, so the check fails with memory to spare. Count
+ * physical memory in use instead, for this module only. A Mac that is really out of memory still fails. */
+typedef unsigned long long (*mesh_limit_t)(void);
+typedef char (*mesh_limited_t)(void);
+static HMODULE g_mesh;
+
+static BOOL WINAPI mesh_memory_status(LPMEMORYSTATUSEX m) {
+    static volatile LONG logged = -1;
+    ULONGLONG committed, physical;
+    LONG swap_gib;
+    if (!GlobalMemoryStatusEx(m)) return FALSE;
+    committed = m->ullTotalPageFile > m->ullAvailPageFile ? m->ullTotalPageFile - m->ullAvailPageFile : 0;
+    physical = m->ullTotalPhys > m->ullAvailPhys ? m->ullTotalPhys - m->ullAvailPhys : 0;
+    if (committed <= physical || physical > m->ullTotalPageFile) return TRUE;
+    m->ullAvailPageFile = m->ullTotalPageFile - physical;
+    swap_gib = (LONG)((committed - physical) >> 30);
+    if (InterlockedExchange(&logged, swap_gib) != swap_gib) {
+        mesh_limited_t limited = (mesh_limited_t)(void *)GetProcAddress(g_mesh, "?if_use_total_memory@MeshTotalMemory@@YA_NXZ");
+        mesh_limit_t limit = (mesh_limit_t)(void *)GetProcAddress(g_mesh, "?get_total_memory@MeshTotalMemory@@YA_KXZ");
+        char line[160];
+        DWORD n;
+        int len = snprintf(line, sizeof(line), "[M5Lab] mesh memory limit_mib=%llu used_mib=%llu swap_excluded_mib=%llu\n",
+                           limited && limit && limited() ? limit() >> 20 : 0ull, physical >> 20, (committed - physical) >> 20);
+        if (len > 0) WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, (DWORD)len, &n, NULL);
+    }
+    return TRUE;
+}
+
+/* Called while Mesh.dll initializes; its imports are bound by then and no thread uses them yet. */
+static void fix_mesh_memory_status(const void *caller) {
+    HMODULE mod = NULL;
+    char path[MAX_PATH], off[2];
+    DWORD len, old;
+    BYTE *base;
+    IMAGE_NT_HEADERS64 *nt;
+    IMAGE_DATA_DIRECTORY dir;
+    FARPROC real = GetProcAddress(GetModuleHandleA("kernel32.dll"), "GlobalMemoryStatusEx");
+    if (g_mesh || !real || GetEnvironmentVariableA("BAMBUSCAN_DISABLE_MESH_MEMORY_FIX", off, sizeof(off))) return;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)caller, &mod)) return;
+    len = GetModuleFileNameA(mod, path, sizeof(path));
+    if (len < 9 || len >= sizeof(path) || lstrcmpiA(path + len - 9, "\\Mesh.dll")) return;
+    base = (BYTE *)mod;
+    nt = (IMAGE_NT_HEADERS64 *)(void *)(base + ((IMAGE_DOS_HEADER *)(void *)base)->e_lfanew);
+    dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+    for (IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(void *)(base + dir.VirtualAddress); d->Name; ++d) {
+        if (!d->OriginalFirstThunk || lstrcmpiA((char *)base + d->Name, "KERNEL32.dll")) continue;
+        IMAGE_THUNK_DATA64 *name = (IMAGE_THUNK_DATA64 *)(void *)(base + d->OriginalFirstThunk);
+        IMAGE_THUNK_DATA64 *slot = (IMAGE_THUNK_DATA64 *)(void *)(base + d->FirstThunk);
+        for (; name->u1.AddressOfData; ++name, ++slot) {
+            if (IMAGE_SNAP_BY_ORDINAL64(name->u1.Ordinal) ||
+                lstrcmpA((char *)((IMAGE_IMPORT_BY_NAME *)(void *)(base + name->u1.AddressOfData))->Name, "GlobalMemoryStatusEx")) continue;
+            if (!VirtualProtect(&slot->u1.Function, sizeof(slot->u1.Function), PAGE_READWRITE, &old)) return;
+            g_mesh = mod;
+            slot->u1.Function = (ULONGLONG)(uintptr_t)mesh_memory_status;
+            VirtualProtect(&slot->u1.Function, sizeof(slot->u1.Function), old, &old);
+            return;
+        }
+    }
+}
+
 void ** CUDARTAPI __cudaRegisterFatBinary(void *fatCubin) {
+    fix_mesh_memory_status(__builtin_return_address(0));
     CudartRegisterFatbinArgs a = { (uint64_t)(uintptr_t)fatCubin, 0, 0, 0 };
     unix_call(CUDART_UNIX_REGISTER_FATBIN, &a);
     uint64_t *handle = (uint64_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(uint64_t));

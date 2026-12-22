@@ -27,6 +27,10 @@ cp -cR "$app" "$copy"
 cp native/engine/bambuscan-engine "$copy/$engine"
 cp build/wine-dlls/x86_64-unix/cudart64_12.so "$copy/$bridge"
 (( $#extra )) && cp $new_pe "$copy/$pe"
+# Display driver: fixes only the known build, refuses anything else. The launcher copies it next to the app.
+zink=Contents/Resources/wine/mesa-kk/libgallium_wgl.dll
+if [[ -f "$copy/$zink" ]] && python3 tools/fix_zink_idle_batch.py "$copy/$zink";then extra+=($zink)
+else echo 'Display driver left unchanged.' >&2; fi
 codesign -f -s - --entitlements "$sig" "$copy/$engine"
 codesign -f -s - "$copy/$bridge"
 codesign -f -s - --entitlements "$sig" "$copy"

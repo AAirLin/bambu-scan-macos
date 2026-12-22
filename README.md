@@ -39,7 +39,8 @@ zsh scripts/update-lab.zsh "/path/to/Bambu Scan M5 Lab.app"
 | [KD-tree 与网格平滑](native/metal-runtime/bs_stack.inc) | 五个内核的逐线程栈从显存移到 Metal 线程空间，只改存储位置，不改运算。原翻译按整个网格申请，30 万点时单次平滑约 3 GiB、单次滤波约 620 MiB。结构或摘要不符、编译失败时回退原翻译。 |
 | [融合回退](native/metal-runtime/bs_scratch.inc) | 不匹配或编译失败时走原始翻译，保留按队列隔离、按需增长、有预算上限的临时缓冲复用。 |
 | [排序](native/metal-runtime/bs_radix.inc) / [相邻去重](native/metal-runtime/bs_unique.inc) | 用分阶段 Metal 计算替代目标 CUB/Thrust 内核的跨线程组等待，保持键序及有效负载。不是通用 CUDA 实现。 |
-| [桥接](wine-dlls/cudart64_12/cudart64_12_unix.c) / [服务端](native/metal-runtime/bs_metal_runtime.mm) | 获取与请求对应的完成凭据，再释放进程级锁。调用方仍等待真实 GPU 结果。清空、复制和释放都不再持锁等待；大块复制在锁外执行，用引用计数阻止途中解除映射。KD-tree 模块按“空闲显存”决定临时表大小，因此只对它上报有上限的数值，其余模块仍得到原值。新旧进程的 IPC 版本不可混用。 |
+| [桥接](wine-dlls/cudart64_12/cudart64_12_unix.c) / [服务端](native/metal-runtime/bs_metal_runtime.mm) | 获取与请求对应的完成凭据，再释放进程级锁。调用方仍等待真实 GPU 结果。清空、复制和释放都不再持锁等待；大块复制在锁外执行，用引用计数阻止途中解除映射。KD-tree 模块按“空闲显存”决定临时表大小，因此只对它上报有上限的数值，其余模块仍得到原值。`Mesh.dll` 的内存检查不再把 macOS 已用的交换空间算作占用。新旧进程的 IPC 版本不可混用。 |
+| [显示驱动](tools/fix_zink_idle_batch.py) | 修补随包 Mesa zink 的空指针竞态：等待的批次已完成并被回收时跳过等待。只接受已知构建；从源码重编驱动时需在 `zink_context.c` 做同样的两处检查。 |
 | [USB](wine-dlls/wineusb/pdo_lock.h) / [启动器](macos-app/AppDelegate.swift) | Wine 设备枚举互斥修复，独立目录，支持 `bambu-scan` 登录回调和可切换的 Retina 2×。 |
 
 没有通过降分辨率、截断点数、跳过同步或伪造进度规避卡顿。相同深度的同批次片元使用确定性的颜色顺序，不承诺与原竞争顺序逐字节一致。未识别的绘制模块不做字符串替换；对于已匹配但参数不合法的排序调用，返回错误而不进入已知可能长时间等待的路径。
