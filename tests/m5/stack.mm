@@ -61,9 +61,13 @@ int main(int argc,char **argv){@autoreleasepool {
             sub("_ptx_lmem = _ptx_lmem_pool;\n    alignas(16) thread uchar bs_stack["+std::to_string(a.local)+"];",
                 "_ptx_lmem = _ptx_lmem_pool + _ptx_gtid * "+std::to_string(a.local)+"ul;");
             assert(undo==unit);assert(!bs_stack_rewrite(fast,a));
+            // Second step, for the radius search only: the spatial order.
+            const bool order=bs_order_rewrite(fast,a.name);assert(order==(f==0 && i==0));
+            if(order){auto same=fast;assert(!bs_order_rewrite(fast,a.name) && same==fast);
+                auto bad=unit+"\nx=_ptx_ctx.lid;";same=bad;assert(!bs_order_rewrite(bad,a.name) && bad==same);}
             // Same compile path as the engine. Handles: 10*module+2*kernel+variant.
             for(int v=0;v<2;v++){
-                BsKernel k=ks[i];k.fusion_stack=k.kd_stack=v;k.handle=1+10*f+2*i+v;
+                BsKernel k=ks[i];k.fusion_stack=k.kd_stack=v;k.kd_order=v&&order;k.handle=1+10*f+2*i+v;
                 BsCompileUnit u{};u.msl_source=v?fast:unit;if(v)u.fallback_msl=unit;
                 bool hit=true,dirty=false;std::string err;std::vector<BsKernel*> ptr{&k};
                 bs_compile_unit_psos(c.device,u,{},ptr,nil,false,false,hit,dirty,err);
@@ -72,6 +76,23 @@ int main(int argc,char **argv){@autoreleasepool {
                 c.kernels[k.handle]=k;
             }
         }
+    }
+    // --- the order is a permutation for ordinary, clustered, NaN and infinite points
+    for(int kind=0;kind<4;kind++){
+        const unsigned n=70001+kind*1024,start=kind*3;auto pts=add((n+start)*16);auto P=(F4*)pts.contents;std::mt19937 rng(kind);std::uniform_real_distribution<float> u(-50,50);
+        for(unsigned i=0;i<n+start;i++){P[i]={u(rng),u(rng),kind==1?0:u(rng),NAN};if(kind==2 && i%3==0)P[i].y=i%2?NAN:INFINITY;if(kind==3)P[i]={7,7,7,0};}
+        std::vector<uint8_t> a(128);const uint64_t va=pts.gpuAddress;memcpy(a.data(),&start,4);memcpy(a.data()+16,&va,8);memcpy(a.data()+116,&n,4);
+        BsBatchLaunchOp op={BS_BATCH_OP_LAUNCH,(n+255)/256,1,1,256,1,1,0,0,128,9};uint32_t count=0;
+        auto cb=[c.default_queue commandBuffer];auto key=bs_encode_order(&c,cb,&op,a.data(),count);assert(key && count==n);
+        auto out=[c.device newBufferWithLength:n*8 options:MTLResourceStorageModeShared];auto e=[cb blitCommandEncoder];
+        [e copyFromBuffer:key sourceOffset:0 toBuffer:out destinationOffset:0 size:n*8];[e endEncoding];[cb commit];[cb waitUntilCompleted];assert(cb.status==MTLCommandBufferStatusCompleted);
+        std::vector<uint8_t> seen(n);auto q=(uint32_t*)out.contents;double step=0,before=0;
+        for(unsigned i=0;i<n;i++){assert(q[2*i]<n && !seen[q[2*i]]++);assert(!i || q[2*i-1]<=q[2*i+1]);
+            if(i && kind<2){auto d=[&](unsigned x,unsigned y){auto A=P[start+x],B=P[start+y];return hypotf(hypotf(A.x-B.x,A.y-B.y),A.z-B.z);};step+=d(q[2*i],q[2*i-2]);before+=d(i,i-1);}}
+        if(kind<2)assert(step*8<before);                                      // and it is spatially coherent
+        op.grid_x--;assert(!bs_encode_order(&c,cb,&op,a.data(),count));op.grid_x++;                  // slots must cover all points
+        const unsigned big=n+1;memcpy(a.data()+116,&big,4);assert(!bs_encode_order(&c,cb,&op,a.data(),count)); // outside the allocation
+        c.slabs.erase(slab--);
     }
     // --- execution
     auto run=[&](uint64_t handle,unsigned n,const std::vector<uint8_t> &p,double *gpu){@autoreleasepool {
@@ -199,7 +220,7 @@ int main(int argc,char **argv){@autoreleasepool {
         if(rounds>2)printf("  %-15s gpu P50 %8.2f -> %8.2f ms   submit+wait P50 %8.2f -> %8.2f ms\n","do_knn",quantile(gpu[0],.5),quantile(gpu[1],.5),quantile(wall[0],.5),quantile(wall[1],.5));
         fflush(stdout);for(unsigned i=0;i<8;i++)c.slabs.erase(slab--);
     };
-    scene(4099,64,1,false,false,2,0);scene(4099,64,1,true,false,2,1);scene(4099,200,1,false,true,2,1);scene(4099,200,.5f,true,true,2,0);
+    scene(4099,64,1,false,false,2,0);scene(4099,64,1,true,false,2,1);scene(4099,200,1,false,true,2,1);scene(4099,200,.5f,true,true,2,0);scene(70001,64,1,true,true,2,1);
     // Mesh smoothing: read-only vertices and CSR neighbours, one output each.
     auto smooth=[&](unsigned n,int rounds){
         const unsigned total=n+17;std::mt19937 rng(n);std::uniform_real_distribution<float> u(0,1);std::normal_distribution<float> noise(0,1);
@@ -238,5 +259,5 @@ int main(int argc,char **argv){@autoreleasepool {
     };
     knn(4099,64,1,2);knn(4099,30,2,2);smooth(4099,2);
     if(!getenv("BAMBU_TEST_QUICK")){scene(300000,200,1,false,false,6,1);scene(300000,200,2,false,false,6,1);knn(300000,64,1,6);smooth(300000,6);}
-    printf("PASS stack: %u byte-exact stage comparisons, source/ABI/structure gates and reversible rewrite\n",compared);
+    printf("PASS stack: %u byte-exact stage comparisons, source/ABI/structure gates, reversible rewrite and spatial order\n",compared);
 }}

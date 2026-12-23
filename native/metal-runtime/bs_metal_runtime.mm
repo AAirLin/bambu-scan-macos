@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <notify.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -146,6 +147,7 @@ struct BsKernel {
     bool fusion_stack=false;
     bool fusion_seen=false;
     bool kd_stack=false;
+    bool kd_order=false;
     int stage=-1;
     uint64_t                    handle;
     uint64_t                    owner_client_id;
@@ -244,6 +246,8 @@ struct BsMetalContext {
     bool radix_tried=false;
     uint64_t radix_hits=0;
     id<MTLComputePipelineState> radix_pso[5]={};
+    bool order_tried=false;
+    id<MTLComputePipelineState> order_pso[2]={};
     bool unique_tried=false;
     uint64_t unique_hits=0;
     id<MTLComputePipelineState> unique_pso[3]={};
@@ -295,9 +299,17 @@ struct BsMetalContext {
 #include "bs_scratch.inc"
 #include "bs_profile.inc"
 #include "bs_fusion.inc"
+static bool bs_find_buf_for_va(BsMetalContext *ctx, uint64_t va, id<MTLBuffer> __strong *out_buf, uint64_t *out_off);
+#include "bs_order.inc"
 #include "bs_stack.inc"
 
 // The GPU idles down between sync points: launch+sync after a 3 ms gap costs ~890 us cold vs ~165 us kept warm.
+// Holding the clock up costs ~5.6 W on a MacBook Air (4.4 -> 10 W for the whole machine). Without a fan that
+// is most of the sustained budget, and heavy thermal pressure slows CPU and GPU 3-4x. So keep the GPU warm
+// only while the machine is cool. BAMBUSCAN_GPU_KEEPWARM: 0 never, always = ignore the temperature.
+static bool bs_keepwarm_allowed(int level, const char *mode) {
+    return (mode && !strcmp(mode,"always")) || level<=0;
+}
 static void *bs_gpu_keepwarm(void *arg) {
     BsMetalContext *ctx = (BsMetalContext *)arg;
     pthread_setname_np("bs-gpu-keepwarm");
@@ -311,10 +323,22 @@ static void *bs_gpu_keepwarm(void *arg) {
         id<MTLBuffer> scratch = [ctx->device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModePrivate];
         if (!queue || !pso || !scratch) return nullptr;
 
+        const char *mode=getenv("BAMBUSCAN_GPU_KEEPWARM");
+        double checked=-1e9; bool allowed=true;
         std::unique_lock<std::mutex> lock(ctx->keepwarm_lock);
         while (!ctx->keepwarm_stop) {
-            if (bs_now_ms() >= ctx->keepwarm_until_ms) {
+            const double now=bs_now_ms();
+            if (now >= ctx->keepwarm_until_ms) {
                 ctx->keepwarm_cv.wait(lock);
+                continue;
+            }
+            if (now-checked>=1000.) {
+                const bool next=bs_keepwarm_allowed(bs_thermal_level(),mode);
+                if (next!=allowed) fprintf(stderr,"[M5Lab] gpu keepwarm=%s\n",next?"on":"off (thermal pressure)");
+                allowed=next; checked=now;
+            }
+            if (!allowed) {
+                ctx->keepwarm_cv.wait_for(lock,std::chrono::seconds(1),[&]{ return ctx->keepwarm_stop; });
                 continue;
             }
             lock.unlock();
@@ -421,6 +445,7 @@ static bool bs_create_shm_slab(BsMetalContext *ctx, uint64_t req_size, BsSlab *o
     uint64_t aligned = bs_align_up_64(req_size == 0 ? BAMBUSCAN_PAGE_SIZE : req_size, BAMBUSCAN_PAGE_SIZE);
     uint64_t sid = ctx->next_slab_id++;
 
+    errno = 0;
     char path[256];
     snprintf(path, sizeof(path), "/tmp/.bs_shm_%d_%llu.bin", getpid(), (unsigned long long)sid);
     int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -428,12 +453,16 @@ static bool bs_create_shm_slab(BsMetalContext *ctx, uint64_t req_size, BsSlab *o
     unlink(path);
 
     if (ftruncate(fd, (off_t)aligned) != 0) {
+        const int why = errno;
         close(fd);
+        errno = why;
         return false;
     }
     void *ptr = mmap(NULL, (size_t)aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (ptr == MAP_FAILED) {
+        const int why = errno;
         close(fd);
+        errno = why;
         return false;
     }
 
@@ -447,21 +476,15 @@ static bool bs_create_shm_slab(BsMetalContext *ctx, uint64_t req_size, BsSlab *o
         return false;
     }
 
-    int send_fd = dup(fd);
-    if (send_fd < 0) {
-        buf = nil;
-        munmap(ptr, (size_t)aligned);
-        close(fd);
-        return false;
-    }
-
+    // Both mappings keep the file alive. Holding a descriptor per slab ran into the 256 limit of apps
+    // started from Finder: allocation #247 failed with "out of memory" however much was free.
     out_slab->slab_id = sid;
-    out_slab->fd = fd;
+    out_slab->fd = -1;
     out_slab->cpu_ptr = ptr;
     out_slab->size_bytes = aligned;
     out_slab->gpu_va = buf.gpuAddress;
     out_slab->mtl_buf = buf;
-    *out_send_fd = send_fd;
+    *out_send_fd = fd; // closed by the caller after sending
     return true;
 }
 
@@ -956,7 +979,7 @@ static void bs_compile_unit_psos(
         return;
     }
     fprintf(stderr,"[M5Lab] %s specialization unavailable, retrying original bytes=%u\n",k.kd_stack?"kd":"fusion",k.local_bytes);
-    k.fusion_stack=k.kd_stack=false;
+    k.fusion_stack=k.kd_stack=k.kd_order=false;
     k.compile_ok=1;
     unit.msl_source=std::move(unit.fallback_msl);
     unit.error.clear();
@@ -1191,7 +1214,7 @@ static int bs_compile_module_metal(
         const BsStackModule *stack=fusion ? nullptr : bs_stack_match(ctx->device,msl_full,staged);
         if (stack) {
             binArchivePath=[cacheDir stringByAppendingPathComponent:
-                [NSString stringWithFormat:@"%s.stack-v1.binarchive",hash.c_str()]];
+                [NSString stringWithFormat:@"%s.stack-v2.binarchive",hash.c_str()]];
             binArchiveURL=[NSURL fileURLWithPath:binArchivePath];
         }
         ParsedMslModule pm;
@@ -1284,9 +1307,11 @@ static int bs_compile_module_metal(
                 for (unsigned i=0;i<stack->count;++i) if (k.name==stack->abi[i].name && k.reach_vis_fns.empty()) {
                     std::string fast=units[u].msl_source;
                     if (bs_stack_rewrite(fast,stack->abi[i])) {
+                        const bool order=!getenv("BAMBUSCAN_DISABLE_KD_ORDER") && bs_order_rewrite(fast,k.name);
                         units[u].fallback_msl=std::move(units[u].msl_source);
                         units[u].msl_source=std::move(fast);
                         k.fusion_stack=k.kd_stack=true;
+                        k.kd_order=order;
                     }
                 }
             }
@@ -1651,6 +1676,10 @@ extern "C" int bs_metal_handle_request_for_client(
             BsSlab slab;
             int send_fd = -1;
             if (!bs_create_shm_slab(ctx, req->size_bytes, &slab, &send_fd)) {
+                const int why = errno;
+                fprintf(stderr, "[M5Lab] allocation failed mib=%llu slabs=%zu used_mib=%llu errno=%d\n",
+                        (unsigned long long)(req->size_bytes >> 20), ctx->slabs.size(),
+                        (unsigned long long)(ctx->device.currentAllocatedSize >> 20), why);
                 bs_make_resp_hdr(hdr, out_hdr, BS_ERR_OUT_OF_MEMORY, 0);
                 pthread_mutex_unlock(&ctx->lock);
                 return 0;
@@ -2378,6 +2407,13 @@ extern "C" int bs_metal_handle_request_for_client(
                         }
                         draw_grid=op->grid_x;
                     }
+                    id<MTLBuffer> order=nil;
+                    uint32_t ordered=0;
+                    if (k.kd_order) {
+                        if (cenc) { [cenc endEncoding]; cenc=nil; }
+                        residency_bound=false;
+                        order=bs_encode_order(ctx,cb,op,pbytes,ordered);
+                    }
                     if (!cenc) { cenc = [cb computeCommandEncoder]; }
                     if (!residency_bound) {
                         MTLResourceUsage rw = MTLResourceUsageRead | MTLResourceUsageWrite;
@@ -2427,6 +2463,10 @@ extern "C" int bs_metal_handle_request_for_client(
                     if (k.native_draw==1) {
                         uint32_t defer=stamp.target!=nil;
                         [cenc setBytes:&defer length:sizeof(defer) atIndex:8];
+                    }
+                    if (k.kd_order) {
+                        [cenc setBuffer:order ?: ctx->dummy_const_buf offset:0 atIndex:9];
+                        [cenc setBytes:&ordered length:sizeof(ordered) atIndex:10];
                     }
                     if (k.vft) {
                         [cenc setVisibleFunctionTable:k.vft atBufferIndex:6];

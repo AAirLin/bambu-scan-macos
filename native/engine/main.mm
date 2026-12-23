@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -159,6 +160,14 @@ int main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     /* No SA_RESTART so SIGINT/SIGTERM wakes accept(). */
     sa.sa_flags = 0;
+
+    // launchd starts apps with a soft limit of 256 descriptors. Fences, slabs in transit and shader
+    // archives all need some; running out looks like a GPU or memory failure to the SDK.
+    struct rlimit files;
+    if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < 10240) {
+        files.rlim_cur = files.rlim_max < 10240 ? files.rlim_max : 10240;
+        setrlimit(RLIMIT_NOFILE, &files);
+    }
 
     signal(SIGPIPE, SIG_IGN);
     sigaction(SIGINT, &sa, nullptr);

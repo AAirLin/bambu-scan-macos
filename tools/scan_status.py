@@ -83,6 +83,38 @@ def slow_summary(engine):
     return out
 
 
+TOTALS = re.compile(r'^\[M5Lab\] totals t=([0-9]{1,12}\.[0-9]{3})(?: thermal=([0-4]))? ws=([0-9]{1,15}) apps=([0-9]{1,15}) busy=([0-9]{1,15})'
+                    r'((?: (?:' + NAMES + r')=[0-9]{1,15}/[0-9]{1,15}/[0-9]{1,15})*)$', re.M)
+
+
+def finish_breakdown(engine, begin, end):
+    """Where the last finish went. Counters are cumulative and written about once per second,
+    so each edge can be off by a second. gpu_s of different queues may overlap; busy does not."""
+    rows = [(float(t), int(ws), int(apps), int(busy),
+             {k: tuple(map(int, v.split('/'))) for k, v in (x.split('=') for x in stages.split())}, int(level or 0))
+            for t, level, ws, apps, busy, stages in TOTALS.findall(engine)]
+    if rows and rows[0][0] > begin and 'bambuscan-engine (arm64) listening on' in engine:
+        # The engine did its first work inside this finish: its own counters started at zero.
+        rows.insert(0, (begin, rows[0][1], rows[0][2], 0, {}, rows[0][5]))
+    first = next((r for r in reversed(rows) if r[0] <= begin), None)
+    last = next((r for r in rows if r[0] >= end), None) or (rows[-1] if rows else None)
+    # A smaller counter means the engine restarted in between.
+    if not first or not last or last[0] <= first[0] or last[3] < first[3]:
+        return None
+    seconds = lambda i: round(max(0, last[i] - first[i]) / 1000, 2)
+    stages = {}
+    for name, now in last[4].items():
+        old = first[4].get(name, (0, 0, 0))
+        if now[0] > old[0]:
+            stages[name] = dict(batches=now[0] - old[0], gpu_s=round((now[1] - old[1]) / 1000, 2),
+                                wall_s=round((now[2] - old[2]) / 1000, 2))
+    # Lines stop while the engine rests, so an old line still holds the counters of the edge itself.
+    window = round((last[0] if last[0] - end <= 1.5 else end) - max(first[0], begin - 1), 2)
+    thermal = max(r[5] for r in rows if first[0] <= r[0] <= last[0])
+    return dict(window_s=window, max_thermal_level=thermal, engine_busy_s=seconds(3), engine_idle_s=round(max(0., window - seconds(3)), 2),
+                window_server_gpu_s=seconds(1), other_apps_gpu_s=seconds(2), stages=stages)
+
+
 def profile_summary(engine):
     buckets = {}
     for stage, enc, gpu, wall, error in PROFILE.findall(engine):
@@ -108,11 +140,12 @@ def profile_summary(engine):
 FINISH_TASK = 3  # SubWinProgress task of "finish scan". Wrap, texture and others reuse the same window.
 
 
-def finish_times(wine):
+def finish_times(wine, window=None):
     """Last finish cycle in the log window. No timestamps, filenames or project IDs in output.
 
     The window can receive its completion shortly BEFORE the worker logs success, so a cycle keeps
     both times in any order. Never pair with another task: the user may start one much later.
+    Pass a list as window to receive begin and end as epoch seconds; they are not reported.
     """
     cycle, start, finished, shown = {}, None, None, None
     for line in wine.splitlines():
@@ -139,6 +172,8 @@ def finish_times(wine):
             finished, cycle = stamp, {}
             if start and stamp >= start:
                 cycle['finish_compute_s'] = round((stamp-start).total_seconds(), 3)
+                if window is not None:
+                    window[:] = [start.timestamp(), stamp.timestamp()]
             start = None
         elif shown is None:
             shown = stamp
@@ -165,7 +200,11 @@ def report(logs):
     state['fusion_stack_seen'] = sorted({int(v) for v in re.findall(r'\[M5Lab\] fusion stack dispatch bytes=(128|3088)\b', engine)})
     state['memset_stream_fence'] = 'memset=stream-fence' in wine
     state['draw_over_100ms_or_error'] = engine.count('[M5Lab] draw completion')
-    state.update(finish_times(wine))
+    window = []
+    state.update(finish_times(wine, window))
+    breakdown = finish_breakdown(engine, *window) if window else None
+    if breakdown:
+        state['finish_breakdown'] = breakdown
     state['ui_stops'] = wine.count('UI unresponsive, heartbeat_gap_ms:')
     state['ui_recoveries'] = wine.count('UI recovered, heartbeat_gap_ms:')
     for name, pattern, text in [
@@ -181,6 +220,8 @@ def report(logs):
         hits = re.findall(pattern, text)
         if hits:
             state[name] = float(hits[-1]) if '.' in hits[-1] else int(hits[-1])
+    # Any of these reaches the SDK as "out of memory", usually followed by an exit.
+    state['allocation_failures'] = len(re.findall(r'^\[M5Lab\] allocation failed mib=', engine, re.M))
     # 8589930566 is the SDK's "not enough memory" from Mesh.dll (module 2, status -4026).
     state['mesh_memory_errors'] = len(re.findall(r'Mesh\w*:\d+\][^\n]*failed, error: 8589930566', wine, re.I))
     fences = re.findall(r'\[M5Lab\] Metal fence ms=(\d+) error=\d+', wine)

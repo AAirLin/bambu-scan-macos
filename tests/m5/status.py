@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory() as root:
         '000000000003 t=1 kernel stream=2 lanchDrawVertices',
         '000000000515 partial',
     ]))
-    (logs/'engine.log').write_text('[M5Lab] native draw ready: hidden\n[M5Lab] fusion scratch grow need=12 capacity=32 MiB\n')
+    (logs/'engine.log').write_text('[M5Lab] allocation failed mib=3 slabs=246 used_mib=738 errno=24\n[M5Lab] native draw ready: hidden\n[M5Lab] fusion scratch grow need=12 capacity=32 MiB\n')
     (logs/'wine.log').write_text('[ScanPointCount] source=hidden count=1000003\nProgress Type: 12, Percentage: 26.25\n[M5Lab] Metal fence ms=2000 error=0\n[M5Lab] kd table budget mib=4096 of 18185\n'
         '[M5Lab] mesh memory limit_mib=24576 used_mib=13217 swap_excluded_mib=4659\n'
         '[2026-12-22 16:46:38.263] [error] [728] [MeshService.cpp:RefineMeshPreview:213] Refine mesh Preview failed, error: 8589930566\n')
@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as root:
     assert result['points'] == 1000003 and result['last_progress_pct'] == 26.25
     assert result['kd_table_mib'] == 4096 and result['mesh_memory_errors'] == 1
     assert (result['mesh_limit_mib'], result['mesh_used_mib'], result['swap_excluded_mib']) == (24576, 13217, 4659)
-    assert result['fusion_pool_mib'] == 32 and result['max_logged_fence_ms'] == 2000
+    assert result['allocation_failures'] == 1 and result['fusion_pool_mib'] == 32 and result['max_logged_fence_ms'] == 2000
     assert result['native_draw_ready'] and not result['native_point_seen']
     assert not result['stamp_seen'] and not result['fusion_stack_seen']
     (logs/'engine.log').write_text('[M5Lab] point stamp ready\n[M5Lab] point stamp dispatch hit=1\n'
@@ -65,5 +65,29 @@ with tempfile.TemporaryDirectory() as root:
     assert result['kd_stack_ready'] == [2160] and result['kd_stack_seen'] == [2160]
     assert result['slow_batches']['transfer'] == dict(count=1, gpu_ms=20., wall_ms=2494., max_scratch_mib=12, max_clear_mib=955)
     assert set(result['slow_batches']) == {'kdfilter', 'transfer'}
-    assert 'hidden' not in json.dumps(result)
-    print('PASS status: empty log, ring wrap, torn row, batch profile and privacy filter')
+    assert 'hidden' not in json.dumps(result) and 'finish_breakdown' not in result
+    # Cumulative counters around one finish of 15.1 s; a restart must not produce a difference.
+    from datetime import datetime
+    begin = datetime(2026, 12, 21, 23, 59, 55, 100000).timestamp()
+    line = '[M5Lab] totals t=%.3f thermal=2 ws=%d apps=%d busy=%d%s\n'
+    rows = [line % (begin-9, 1, 1, 1, ' draw=1/1/1'), line % (begin-.5, 1000, 9000, 20000, ' field=100/4000/5000 draw=7/8/9'),
+            line % (begin+7, 1500, 9500, 24000, ' field=300/7000/9000 hidden=1/1/1'),
+            line % (begin+15.5, 2000, 8000, 30000, ' field=600/9500/12000 draw=7/8/9 kdfilter=1/2500/2600'),
+            line % (begin+99, 9000, 9000, 90000, ' field=900/99000/99000')]
+    (logs/'wine.log').write_text(cycle)
+    (logs/'engine.log').write_text(''.join(rows))
+    assert report(logs)['finish_breakdown'] == dict(
+        window_s=16., max_thermal_level=2, engine_busy_s=10., engine_idle_s=6., window_server_gpu_s=1., other_apps_gpu_s=0.,
+        stages=dict(field=dict(batches=500, gpu_s=5.5, wall_s=7.), kdfilter=dict(batches=1, gpu_s=2.5, wall_s=2.6)))
+    # The previous line may be minutes old; that rest is not part of the finish.
+    (logs/'engine.log').write_text((line % (begin-300, 1000, 9000, 20000, ' field=100/4000/5000')) + rows[3])
+    assert report(logs)['finish_breakdown']['window_s'] == 16.5
+    (logs/'engine.log').write_text(''.join(rows[:2]) + line % (begin+15.5, 5, 5, 5, ''))
+    assert 'finish_breakdown' not in report(logs)
+    (logs/'engine.log').write_text(''.join(rows[3:]))
+    assert 'finish_breakdown' not in report(logs)
+    # First GPU work of a new engine happens inside the finish; also accept lines without a level.
+    (logs/'engine.log').write_text('bambuscan-engine (arm64) listening on hidden\n' + ''.join(rows[2:4]).replace(' thermal=2', ''))
+    first = report(logs)['finish_breakdown']
+    assert first['stages']['field']['batches'] == 600 and first['engine_busy_s'] == 30. and first['max_thermal_level'] == 0
+    print('PASS status: empty log, ring wrap, torn row, batch profile, finish breakdown and privacy filter')
