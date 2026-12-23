@@ -65,47 +65,48 @@ Tested with Bambu Scan `01.00.00.50` on one Apple M5 running macOS 27.3.
 | Re-fuse point clouds, about 2 million input points | ✅ About 15 rounds, 10–12 s each |
 | Generate and refine meshes, up to 3.6 million triangles | ✅ Tested |
 | Live scanning with a scanner attached | ⚠️ An earlier build produced a scan of 1.65 million points; not yet retested with the latest fixes |
-| Complete DMG build from a clean machine | ⚠️ Not verified in this fork |
+| Build the DMG from a fresh clone, install it and start from an empty profile | ✅ Tested on the same Mac |
 | Intel Macs | ❌ Not supported |
 
 ## Requirements
 
-- An Apple Silicon Mac with Rosetta 2. GPU-accelerated OpenGL needs macOS 26 or newer. Other chips than M5 are untested in this fork.
+- An Apple Silicon Mac with macOS 26 or newer and Rosetta 2. Other chips than M5 are untested in this fork.
 - The official Bambu Scan Windows installer, version `01.00.00.50`
 - At least 8 GB of free disk space, plus space for projects
 
-To build it you also need:
+## Install
+
+1. Download the `.dmg` from [Releases](https://github.com/AAirLin/bambu-scan-macos/releases/latest), open it and drag **Bambu Scan M5 Lab** to `/Applications`.
+2. The app is not notarized by Apple, so macOS blocks it at first. Clear the quarantine flag once:
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/Bambu Scan M5 Lab.app"
+   ```
+
+3. Open the app and select the Windows installer when asked.
+4. Wait for the first launch to compile shaders. This took about 7 minutes on the test machine. Later launches took about 12 seconds.
+
+If you already have **Bambu Scan M5 Lab**, quit it and replace the app. Your projects and settings are kept.
+
+App data, including projects, is in `~/Library/Application Support/BambuScanM5Lab/`. Back up your projects before trying a new build.
+
+## Build from source
+
+You also need:
 
 - Xcode Command Line Tools with a macOS 26 or newer SDK
 - [Rust](https://rustup.rs/), Python 3 and [`uv`](https://docs.astral.sh/uv/)
-- Wine Stable 11.0 at `/Applications/Wine Stable.app`, or set `BAMBUSCAN_WINE_SRC` to its runtime directory
+- Wine Stable 11.0 at `/Applications/Wine Stable.app`, or set `BAMBUSCAN_WINE_SRC` to its `Contents/Resources/wine` directory. The release uses [this build](https://github.com/Gcenx/macOS_Wine_builds/releases/tag/11.0_1).
 - Homebrew packages: `brew install mingw-w64 bison llvm spirv-llvm-translator libclc spirv-tools pkgconf`
-
-## Build and install
-
-There are no prebuilt downloads yet.
 
 ```sh
 git clone https://github.com/AAirLin/bambu-scan-macos.git
 cd bambu-scan-macos
-bash scripts/build_dmg.sh
-bash scripts/verify_clean_dist.sh
+bash scripts/build_dmg.sh          # builds everything, including Mesa, into dist/
+bash scripts/verify_clean_dist.sh  # checks the app and disk image
 ```
 
-1. Open the disk image in `dist/` and drag **Bambu Scan M5 Lab** to `/Applications`.
-2. Open the app and select the Windows installer when asked.
-3. Wait for the first launch to compile shaders. It can take several minutes. Later launches took about 12 seconds on the test machine.
-
-> [!NOTE]
-> A DMG built this way does not include the two display driver fixes (the readback crash and the window surface leak). The script builds Mesa from source, while the fixes are currently a binary patch for one known Mesa build. To include them, make the changes described in [`tools/fix_zink.py`](tools/fix_zink.py) in Mesa's `zink_context.c`.
-
-To update the engine and bridge in an existing **Bambu Scan M5 Lab** app, quit it first, then run:
-
-```sh
-zsh scripts/update-lab.zsh "/path/to/Bambu Scan M5 Lab.app"
-```
-
-App data, including projects, is in `~/Library/Application Support/BambuScanM5Lab/`. Back up your projects before trying a new build.
+To replace only the engine and bridge in an app you already have, quit it and run `zsh scripts/update-lab.zsh "/path/to/Bambu Scan M5 Lab.app"`.
 
 ## Test
 

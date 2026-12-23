@@ -18,6 +18,7 @@
 //   wuia pkey <hwnd-hex> <vk>    post a key press to a window (no foreground needed)
 #include <windows.h>
 #include <uiautomation.h>
+#include <locale.h>
 #include <stdio.h>
 #include <wchar.h>
 
@@ -112,6 +113,7 @@ static IUIAutomationElement *find_by_name(const wchar_t *want, POINT *offset) {
 }
 
 int wmain(int argc, wchar_t **argv) {
+    setlocale(LC_ALL, ".UTF8");   // otherwise wprintf stops at the first non-ASCII label
     if (argc < 2) { fwprintf(stderr, L"usage: wuia dump|invoke|click|type|key ...\n"); return 2; }
     SetProcessDPIAware();
     CoInitializeEx(NULL, COINIT_MULTITHREADED);

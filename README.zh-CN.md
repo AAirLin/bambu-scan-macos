@@ -65,47 +65,48 @@ CUDA 内核、OpenGL 绘制、纹理修复和超分辨率都通过 Metal 在 GPU
 | 重新融合点云，输入约 200 万点 | ✅ 约 15 轮，每轮 10–12 秒 |
 | 生成和细化网格，最多 360 万面 | ✅ 已测试 |
 | 连接扫描仪实时扫描 | ⚠️ 较早版本扫出过 165 万点的点云，最新修复后尚未复测 |
-| 在全新机器上完整构建 DMG | ⚠️ 本分支尚未验证 |
+| 从全新克隆构建 DMG，安装并从空白环境启动 | ✅ 已在同一台 Mac 上测试 |
 | Intel Mac | ❌ 不支持 |
 
 ## 系统要求
 
-- Apple 芯片的 Mac，已安装 Rosetta 2。OpenGL 使用 GPU 加速需要 macOS 26 或更新版本。本分支没有在 M5 以外的芯片上测试过。
+- Apple 芯片的 Mac，macOS 26 或更新版本，已安装 Rosetta 2。本分支没有在 M5 以外的芯片上测试过。
 - 官方 Bambu Scan Windows 安装包，版本 `01.00.00.50`
 - 至少 8 GB 可用磁盘空间，扫描项目另计
 
-从源码构建还需要：
+## 安装
+
+1. 从 [Releases](https://github.com/AAirLin/bambu-scan-macos/releases/latest) 下载 `.dmg`，打开后把 **Bambu Scan M5 Lab** 拖到“应用程序”。
+2. 应用没有经过 Apple 公证，首次打开会被 macOS 拦截。运行一次下面的命令解除隔离：
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/Bambu Scan M5 Lab.app"
+   ```
+
+3. 打开应用，按提示选择 Windows 安装包。
+4. 等待首次启动编译着色器，在测试机上约 7 分钟。之后启动约 12 秒。
+
+如果已经装过 **Bambu Scan M5 Lab**，退出后直接替换应用即可，项目和设置会保留。
+
+应用数据（包括扫描项目）在 `~/Library/Application Support/BambuScanM5Lab/`。换用新构建前请先备份项目。
+
+## 从源码构建
+
+还需要：
 
 - Xcode 命令行工具，macOS 26 或更新的 SDK
 - [Rust](https://rustup.rs/)、Python 3 和 [`uv`](https://docs.astral.sh/uv/)
-- Wine Stable 11.0，放在 `/Applications/Wine Stable.app`，或用 `BAMBUSCAN_WINE_SRC` 指向它的运行时目录
+- Wine Stable 11.0，放在 `/Applications/Wine Stable.app`，或用 `BAMBUSCAN_WINE_SRC` 指向它的 `Contents/Resources/wine` 目录。发布版使用的是 [这个构建](https://github.com/Gcenx/macOS_Wine_builds/releases/tag/11.0_1)。
 - Homebrew 依赖：`brew install mingw-w64 bison llvm spirv-llvm-translator libclc spirv-tools pkgconf`
-
-## 构建与安装
-
-目前没有可直接下载的安装包。
 
 ```sh
 git clone https://github.com/AAirLin/bambu-scan-macos.git
 cd bambu-scan-macos
-bash scripts/build_dmg.sh
-bash scripts/verify_clean_dist.sh
+bash scripts/build_dmg.sh          # 构建全部组件（包括 Mesa），输出到 dist/
+bash scripts/verify_clean_dist.sh  # 检查应用和磁盘映像
 ```
 
-1. 打开 `dist/` 中的磁盘映像，把 **Bambu Scan M5 Lab** 拖到“应用程序”。
-2. 打开应用，按提示选择 Windows 安装包。
-3. 首次启动要编译着色器，可能需要几分钟。之后在测试机上启动约 12 秒。
-
-> [!NOTE]
-> 这样构建的 DMG 不含两项显示驱动修复（读回大点云时闪退、窗口表面泄漏）。脚本会从源码编译 Mesa，而这两项修复目前只是针对一个已知 Mesa 构建的二进制补丁。要包含它们，需按 [`tools/fix_zink.py`](tools/fix_zink.py) 的说明修改 Mesa 的 `zink_context.c`。
-
-如果已经有 **Bambu Scan M5 Lab**，先退出应用，再运行下面的命令更新引擎和桥接库：
-
-```sh
-zsh scripts/update-lab.zsh "/path/to/Bambu Scan M5 Lab.app"
-```
-
-应用数据（包括扫描项目）在 `~/Library/Application Support/BambuScanM5Lab/`。换用新构建前请先备份项目。
+如果只想替换已有应用中的引擎和桥接库，先退出应用，再运行 `zsh scripts/update-lab.zsh "/path/to/Bambu Scan M5 Lab.app"`。
 
 ## 测试
 
