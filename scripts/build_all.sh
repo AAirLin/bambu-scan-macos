@@ -10,6 +10,13 @@ BIN_DIR="$BUILD_DIR/bin"
 WINE_PLUGINS_DIR="$BUILD_DIR/wine-plugins"
 ALLOW_PARTIAL="${ALLOW_PARTIAL:-0}"
 
+# Without this, clang targets the SDK's own version and older macOS 26 releases are left out.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}"
+# Keep the builder's home directory out of Rust panic messages. The encoded form allows spaces in paths.
+if [[ -z "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~"
+fi
+
 mkdir -p "$BIN_DIR" "$WINE_PLUGINS_DIR/x86_64-windows" "$WINE_PLUGINS_DIR/x86_64-unix"
 
 echo "==> [1/4] Building Rust ptx2msl crate"

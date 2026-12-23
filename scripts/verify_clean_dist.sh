@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$ROOT/dist/Bambu Scan M5 Lab.app"
-DMG_PATH="$ROOT/dist/BambuScan-0.1.2-arm64.dmg"
+DMG_PATH="$ROOT/dist/BambuScan-0.2.0-arm64.dmg"
 REPO_ONLY=0
 ALLOW_PARTIAL="${ALLOW_PARTIAL:-0}"
 
@@ -87,6 +87,17 @@ CHECKSUMS
   elif [[ "$ALLOW_PARTIAL" != "1" ]]; then
     fail "$label missing Contents/MacOS/bambuscan-engine"
   fi
+
+  # A binary built for a newer macOS than Info.plist promises, or one naming the builder's home, must not ship
+  local min_os macho os
+  min_os="$(plutil -extract LSMinimumSystemVersion raw -o - "$bundle/Contents/Info.plist")"
+  for macho in "$bundle"/Contents/MacOS/* "$wine_dir"/mesa-kk/vulkan/*.dylib \
+    "$wine_dir"/lib/wine/x86_64-unix/{cudart64_12,rc_super_resolution,wineusb,wlanapi}.so; do
+    [[ -f "$macho" ]] || continue
+    os="$(vtool -show-build "$macho" | awk '/minos/{print $2; exit}')"
+    [[ "$(printf '%s\n%s\n' "$os" "$min_os" | sort -V | tail -1)" == "$min_os" ]] || fail "$label ${macho#$bundle/} needs macOS $os, Info.plist says $min_os"
+    ! grep -qaF "$HOME/" "$macho" || fail "$label ${macho#$bundle/} contains the builder's home path"
+  done
 
   codesign --verify --strict --verbose=2 "$bundle" || fail "$label codesign verification failed"
 

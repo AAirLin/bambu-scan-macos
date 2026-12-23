@@ -8,6 +8,8 @@
 # kk-residency.patch: KosmicKrisp kept one residency set per swapchain on its single Metal 4 queue, and Metal
 # aborts past 32; Bambu Scan's Qt UI has more GL windows than that. The patch makes each layer resident only
 # for the commit that presents to it.
+# zink-context-lifetime.patch: zink dereferenced last_batch_state after the batch had completed and been
+# recycled, and kept a window's swapchain alive when its context was destroyed before drawing to it.
 # Outputs: build/mesa/ (opengl32.dll + libgallium_wgl.dll, only ever placed next to Bambu Scan.exe) and
 # build/vulkan/ (libMoltenVK.dylib shim + libvulkan_kosmickrisp.dylib). Neither is under build/x86_64-*,
 # so build_all.sh does not copy them into Wine's builtin DLLs.
@@ -48,12 +50,13 @@ $(TARBALL):
 	echo "$(MESA_SHA256)  $@.tmp" | shasum -a 256 -c -
 	mv $@.tmp $@
 
-$(SRC)/.extracted: $(TARBALL) kk-residency.patch shaderimage-unsized.patch win32-swapchain-extent.patch
+$(SRC)/.extracted: $(TARBALL) kk-residency.patch shaderimage-unsized.patch win32-swapchain-extent.patch zink-context-lifetime.patch
 	rm -rf $(SRC)
 	tar xzf $(TARBALL) -C build
 	patch -d $(SRC) -p1 --quiet < kk-residency.patch
 	patch -d $(SRC) -p1 --quiet < shaderimage-unsized.patch
 	patch -d $(SRC) -p1 --quiet < win32-swapchain-extent.patch
+	patch -d $(SRC) -p1 --quiet < zink-context-lifetime.patch
 	touch $@
 
 $(VENV)/bin/meson:

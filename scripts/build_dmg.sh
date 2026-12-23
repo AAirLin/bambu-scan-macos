@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.2"
+VERSION="0.2.0"
 APP_NAME="Bambu Scan M5 Lab.app"
 DIST_DIR="$ROOT/dist"
 BUILD_DIR="$ROOT/build"
@@ -72,6 +72,7 @@ if [[ -d "$WINE_SRC" ]]; then
     plugin="$BUILD_DIR/wine-plugins/x86_64-unix/$name"
     if [[ -f "$plugin" || "$ALLOW_PARTIAL" != "1" ]]; then
       cp -f "$plugin" "$WINE_DEST/lib/wine/x86_64-unix/"
+      strip -S "$WINE_DEST/lib/wine/x86_64-unix/$name"
     fi
   done
 
@@ -124,6 +125,11 @@ elif [[ "$ALLOW_PARTIAL" != "1" ]]; then
 else
   echo "WARN: Skipping Wine runtime bundling because $WINE_SRC is missing (ALLOW_PARTIAL=1)"
 fi
+
+# The linker's debug map lists object files under the builder's home directory.
+for name in BambuScanLauncher bambuscan-engine bambuscan-ptx-compile; do
+  if [[ -f "$APP_DIR/Contents/MacOS/$name" ]]; then strip -S "$APP_DIR/Contents/MacOS/$name"; fi
+done
 
 echo "==> Signing native arm64 executables and outer .app bundle"
 if [[ -f "$APP_DIR/Contents/MacOS/bambuscan-ptx-compile" ]]; then

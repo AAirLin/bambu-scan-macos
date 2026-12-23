@@ -1,0 +1,32 @@
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -195,6 +195,8 @@
+ 
+    pipe_resource_reference(&ctx->dummy_xfb_buffer, NULL);
+    zink_resource_reference(&ctx->swapchain, NULL);
++   /* set by flush_resource when a window is left without being drawn to */
++   zink_resource_reference(&ctx->needs_present, NULL);
+ 
+    zink_descriptors_deinit_bindless(ctx);
+ 
+@@ -4276,6 +4278,9 @@
+ stall(struct zink_context *ctx)
+ {
+    struct zink_screen *screen = zink_screen(ctx->base.screen);
++   /* NULL: every submitted batch has already completed and been recycled */
++   if (!ctx->last_batch_state)
++      return;
+    sync_flush(ctx, ctx->last_batch_state);
+    zink_screen_timeline_wait(screen, ctx->last_batch_state->fence.batch_id, OS_TIMEOUT_INFINITE);
+ }
+@@ -4910,7 +4915,9 @@
+       /* not submitted yet */
+       flush_batch(ctx, true);
+       bs = ctx->last_batch_state;
+-      assert(bs);
++      /* NULL: the batch has already completed and been recycled */
++      if (!bs)
++         return;
+       batch_id = bs->fence.batch_id;
+    }
+    assert(batch_id);
